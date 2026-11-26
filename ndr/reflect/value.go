@@ -25,12 +25,18 @@ func CheckValue(t *TypeDesc, v any) error {
 		}
 		return nil
 
+	case t.Kind == KindString:
+		if _, ok := v.(string); !ok {
+			return fmt.Errorf("ndr: %T where a string is needed (%s)", v, t.name())
+		}
+		return nil
+
 	case t.Kind == KindArray:
 		a, ok := v.([]any)
 		if !ok {
 			return fmt.Errorf("ndr: %T where an array %s is needed", v, t.name())
 		}
-		if len(a) != t.Len {
+		if t.Size == nil && len(a) != t.Len {
 			return fmt.Errorf("ndr: array of %d elements where %d are needed (%s)", len(a), t.Len, t.name())
 		}
 		for i := range a {
@@ -165,12 +171,20 @@ func ReadPrimitive(r ndr.Reader, k Kind) (any, error) {
 }
 
 // WriteValue function writes the value v of the type t. A nil value is the zero value of
-// the type, except for a pointer, where it is the null pointer.
-func WriteValue(ctx context.Context, w ndr.Writer, t *TypeDesc, v any) error {
+// the type, except for a pointer, where it is the null pointer. The scope is the struct the value
+// is a member of (nil if none): the sizes of conformant arrays are its members.
+func WriteValue(ctx context.Context, w ndr.Writer, t *TypeDesc, v any, scope *Struct) error {
 
 	switch {
 	case t.Kind.IsPrimitive():
 		return WritePrimitive(w, t.Kind, v)
+
+	case t.Kind == KindString:
+		s, ok := v.(string)
+		if v != nil && !ok {
+			return fmt.Errorf("ndr: %T where a string is needed (%s)", v, t.name())
+		}
+		return WriteString(ctx, w, t, s)
 
 	case t.Kind == KindStruct:
 		s, _ := v.(*Struct)
@@ -186,32 +200,101 @@ func WriteValue(ctx context.Context, w ndr.Writer, t *TypeDesc, v any) error {
 		if v != nil && !ok {
 			return fmt.Errorf("ndr: %T where an array %s is needed", v, t.name())
 		}
-		if len(a) != t.Len {
-			return fmt.Errorf("ndr: array of %d elements where %d are needed (%s)", len(a), t.Len, t.name())
-		}
-		for i := range a {
-			if err := WriteValue(ctx, w, t.Elem, a[i]); err != nil {
-				return fmt.Errorf("[%d]: %w", i, err)
+		if t.Size == nil {
+			if len(a) != t.Len {
+				return fmt.Errorf("ndr: array of %d elements where %d are needed (%s)", len(a), t.Len, t.name())
 			}
+			return WriteElems(ctx, w, t, a, uint64(t.Len), scope)
 		}
-		return nil
+		size, err := t.Size.Eval(scope)
+		if err != nil {
+			return err
+		}
+		if err := w.WriteSize(size); err != nil {
+			return err
+		}
+		return WriteElems(ctx, w, t, a, size, scope)
 
 	case t.Kind == KindPointer:
+		if v == nil && t.Elem.Kind == KindArray && t.Elem.Size != nil {
+			// a nil array of a size that is not zero is memory that was allocated and
+			// is zero: the pointer is there.
+			size, err := t.Elem.Size.Eval(scope)
+			if err != nil {
+				return err
+			}
+			if size > 0 {
+				v = []any(nil)
+			}
+		}
 		if v == nil {
 			return w.WritePointer(nil)
 		}
 		// the referent is written after the struct it is a member of, with the deferred data.
 		return w.WritePointer(v, ndr.MarshalNDRFunc(func(ctx context.Context, w ndr.Writer) error {
-			return WriteValue(ctx, w, t.Elem, v)
+			return WriteValue(ctx, w, t.Elem, v, scope)
 		}))
 	}
 
 	return fmt.Errorf("ndr: unsupported kind %s", t.Kind)
 }
 
+// WriteElems function writes the elements of the array t: the first size of a, then zero
+// elements if a is shorter, nothing of what is longer.
+func WriteElems(ctx context.Context, w ndr.Writer, t *TypeDesc, a []any, size uint64, scope *Struct) error {
+	for i := range a {
+		if uint64(i) >= size {
+			return nil
+		}
+		if err := WriteValue(ctx, w, t.Elem, a[i], scope); err != nil {
+			return fmt.Errorf("[%d]: %w", i, err)
+		}
+	}
+	for i := uint64(len(a)); i < size; i++ {
+		if err := WriteValue(ctx, w, t.Elem, t.Elem.New(), scope); err != nil {
+			return fmt.Errorf("[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// WriteString function writes a string (the size words and the characters) with the helpers of
+// the runtime.
+func WriteString(ctx context.Context, w ndr.Writer, t *TypeDesc, s string) error {
+	switch {
+	case t.CharSize == 2 && t.Terminated:
+		return ndr.WriteUTF16NString(ctx, w, s)
+	case t.CharSize == 2:
+		return ndr.WriteUTF16String(ctx, w, s)
+	case t.Terminated:
+		return ndr.WriteCharNString(ctx, w, s)
+	}
+	return ndr.WriteCharString(ctx, w, s)
+}
+
+// ReadString function reads a string, see WriteString.
+func ReadString(ctx context.Context, r ndr.Reader, t *TypeDesc) (string, error) {
+	var (
+		s   string
+		err error
+	)
+	switch {
+	case t.CharSize == 2 && t.Terminated:
+		err = ndr.ReadUTF16NString(ctx, r, &s)
+	case t.CharSize == 2:
+		err = ndr.ReadUTF16String(ctx, r, &s)
+	case t.Terminated:
+		err = ndr.ReadCharNString(ctx, r, &s)
+	default:
+		err = ndr.ReadCharString(ctx, r, &s)
+	}
+	return s, err
+}
+
 // ReadValue function reads a value of the type t into dst. The referent of a pointer is read
-// later, with the deferred data: dst must stay valid until the whole message is read.
-func ReadValue(ctx context.Context, r ndr.Reader, t *TypeDesc, dst *any) error {
+// later, with the deferred data: dst must stay valid until the whole message is read. The scope
+// is the struct the value is a member of, see WriteValue.
+func ReadValue(ctx context.Context, r ndr.Reader, t *TypeDesc, dst *any, scope *Struct) error {
 
 	switch {
 	case t.Kind.IsPrimitive():
@@ -220,6 +303,14 @@ func ReadValue(ctx context.Context, r ndr.Reader, t *TypeDesc, dst *any) error {
 			return err
 		}
 		*dst = v
+		return nil
+
+	case t.Kind == KindString:
+		s, err := ReadString(ctx, r, t)
+		if err != nil {
+			return err
+		}
+		*dst = s
 		return nil
 
 	case t.Kind == KindStruct:
@@ -231,21 +322,48 @@ func ReadValue(ctx context.Context, r ndr.Reader, t *TypeDesc, dst *any) error {
 		return nil
 
 	case t.Kind == KindArray:
-		a := make([]any, t.Len)
-		for i := range a {
-			if err := ReadValue(ctx, r, t.Elem, &a[i]); err != nil {
-				return fmt.Errorf("[%d]: %w", i, err)
-			}
+		if t.Size == nil {
+			return ReadElems(ctx, r, t, uint64(t.Len), dst, scope)
 		}
-		*dst = a
-		return nil
+		var size uint64
+		if err := r.ReadSize(&size); err != nil {
+			return err
+		}
+		return ReadElems(ctx, r, t, FixSize(t, size, scope), dst, scope)
 
 	case t.Kind == KindPointer:
 		return r.ReadPointerWithHook(dst, ndr.PointerHook{OnNull: func() { *dst = nil }},
 			ndr.UnmarshalNDRFunc(func(ctx context.Context, r ndr.Reader) error {
-				return ReadValue(ctx, r, t.Elem, dst)
+				return ReadValue(ctx, r, t.Elem, dst, scope)
 			}))
 	}
 
 	return fmt.Errorf("ndr: unsupported kind %s", t.Kind)
+}
+
+// FixSize function returns the size of a conformant array that was read: in the opaque mode the
+// size words are not on the wire and read as zero, the size is then the one of the members.
+func FixSize(t *TypeDesc, size uint64, scope *Struct) uint64 {
+	if size == 0 {
+		if n, err := t.Size.Eval(scope); err == nil && int64(n) > 0 {
+			return n
+		}
+	}
+	return size
+}
+
+// ReadElems function reads size elements of the array t into dst; the size is checked
+// against what is left to read.
+func ReadElems(ctx context.Context, r ndr.Reader, t *TypeDesc, size uint64, dst *any, scope *Struct) error {
+	if size > uint64(r.Len()) {
+		return fmt.Errorf("ndr: buffer overflow for size %d of an array (%s)", size, t.name())
+	}
+	a := make([]any, size)
+	for i := range a {
+		if err := ReadValue(ctx, r, t.Elem, &a[i], scope); err != nil {
+			return fmt.Errorf("[%d]: %w", i, err)
+		}
+	}
+	*dst = a
+	return nil
 }

@@ -80,10 +80,123 @@ func (s *Struct) Range(f func(FieldDesc, any) bool) {
 	}
 }
 
+// SizeInfo function returns the size words of a conformant struct: the number of elements of
+// the array that ends it, or what the conformant struct that ends it has. It is nil for a struct
+// that is not conformant.
+func (s *Struct) SizeInfo() ([]uint64, error) {
+
+	i := s.desc.TailIndex()
+	if s.desc.Dims() == 0 {
+		return nil, nil
+	}
+
+	f := s.desc.Fields[i]
+	if f.Type.Kind == KindStruct {
+		return s.vals[i].(*Struct).SizeInfo()
+	}
+
+	n, err := f.Type.Size.Eval(s)
+	if err != nil {
+		return nil, err
+	}
+	return []uint64{n}, nil
+}
+
+// PreparePayload function sets the members that hold the number of elements of arrays to the
+// length of the array if the array is there and the member is zero, as the generated code does
+// before it writes a struct.
+func (s *Struct) PreparePayload() error {
+
+	for i, f := range s.desc.Fields {
+
+		if f.Ignore {
+			continue
+		}
+
+		t, v := f.Type, s.vals[i]
+		if t.Kind == KindPointer {
+			t = t.Elem
+		}
+		if t.Kind == KindStruct {
+			if inner, ok := v.(*Struct); ok && inner != nil {
+				if err := inner.PreparePayload(); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		a, ok := v.([]any)
+		if t.Kind != KindArray || t.Size == nil || t.Size.Func != nil || !ok || a == nil {
+			continue
+		}
+
+		j := s.desc.FieldIndex(t.Size.Field)
+		if n, err := Uint64Of(s.vals[j]); err != nil || n != 0 {
+			continue
+		}
+		size, err := FromUint64(s.desc.Fields[j].Type, uint64(len(a)))
+		if err != nil {
+			return err
+		}
+		s.vals[j] = size
+	}
+	return nil
+}
+
+// FromUint64 function returns n as a value of the type t, which is a primitive of an
+// integer kind (or a pointer to one).
+func FromUint64(t *TypeDesc, n uint64) (any, error) {
+	if t.Kind == KindPointer {
+		t = t.Elem
+	}
+	switch t.Kind {
+	case KindInt8:
+		return int8(n), nil
+	case KindUint8:
+		return uint8(n), nil
+	case KindInt16:
+		return int16(n), nil
+	case KindUint16:
+		return uint16(n), nil
+	case KindInt32:
+		return int32(n), nil
+	case KindUint32:
+		return uint32(n), nil
+	case KindInt64:
+		return int64(n), nil
+	case KindUint64:
+		return n, nil
+	case KindInt3264:
+		return ndr.Int3264(n), nil
+	case KindUint3264:
+		return ndr.Uint3264(n), nil
+	}
+	return nil, fmt.Errorf("ndr: %s is not an integer", t.Kind)
+}
+
 // MarshalNDR function implements the Marshaler interface.
 func (s *Struct) MarshalNDR(ctx context.Context, w ndr.Writer) error {
 
 	t := s.desc
+
+	if err := s.PreparePayload(); err != nil {
+		return err
+	}
+
+	// the size words of a conformant struct precede it, once, for the outermost one.
+	sizeInfo, ok := ctx.Value(ndr.SizeInfo).([]uint64)
+	if t.Dims() > 0 && !ok {
+		var err error
+		if sizeInfo, err = s.SizeInfo(); err != nil {
+			return err
+		}
+		for _, sz := range sizeInfo {
+			if err := w.WriteSize(sz); err != nil {
+				return err
+			}
+		}
+		ctx = context.WithValue(ctx, ndr.SizeInfo, sizeInfo)
+	}
 
 	if t.Align > 1 {
 		if err := w.WriteAlign(t.Align); err != nil {
@@ -91,11 +204,24 @@ func (s *Struct) MarshalNDR(ctx context.Context, w ndr.Writer) error {
 		}
 	}
 
+	tail := -1
+	if t.Dims() > 0 {
+		tail = t.TailIndex()
+	}
+
 	for i, f := range t.Fields {
 		if f.Ignore {
 			continue
 		}
-		if err := WriteValue(ctx, w, f.Type, s.vals[i]); err != nil {
+		var err error
+		if i == tail && f.Type.Kind == KindArray {
+			// the size of the array that ends the struct was written in front of it.
+			a, _ := s.vals[i].([]any)
+			err = WriteElems(ctx, w, f.Type, a, sizeInfo[0], s)
+		} else {
+			err = WriteValue(ctx, w, f.Type, s.vals[i], s)
+		}
+		if err != nil {
 			return fmt.Errorf("%s: %w", f.Name, err)
 		}
 	}
@@ -116,17 +242,39 @@ func (s *Struct) UnmarshalNDR(ctx context.Context, r ndr.Reader) error {
 
 	t := s.desc
 
+	sizeInfo, ok := ctx.Value(ndr.SizeInfo).([]uint64)
+	if dims := t.Dims(); dims > 0 && !ok {
+		sizeInfo = make([]uint64, dims)
+		for i := range sizeInfo {
+			if err := r.ReadSize(&sizeInfo[i]); err != nil {
+				return err
+			}
+		}
+		ctx = context.WithValue(ctx, ndr.SizeInfo, sizeInfo)
+	}
+
 	if t.Align > 1 {
 		if err := r.ReadAlign(t.Align); err != nil {
 			return err
 		}
 	}
 
+	tail := -1
+	if t.Dims() > 0 {
+		tail = t.TailIndex()
+	}
+
 	for i, f := range t.Fields {
 		if f.Ignore {
 			continue
 		}
-		if err := ReadValue(ctx, r, f.Type, &s.vals[i]); err != nil {
+		var err error
+		if i == tail && f.Type.Kind == KindArray {
+			err = ReadElems(ctx, r, f.Type, FixSize(f.Type, sizeInfo[0], s), &s.vals[i], s)
+		} else {
+			err = ReadValue(ctx, r, f.Type, &s.vals[i], s)
+		}
+		if err != nil {
 			return fmt.Errorf("%s: %w", f.Name, err)
 		}
 	}

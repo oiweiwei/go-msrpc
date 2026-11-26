@@ -165,3 +165,66 @@ func TestValidate(t *testing.T) {
 		}
 	}
 }
+
+// struct { int32 n; int32 data[n]; }: the size word precedes the struct, PreparePayload fills n.
+func confStruct() *ndrreflect.TypeDesc {
+	return &ndrreflect.TypeDesc{Kind: ndrreflect.KindStruct, Name: "C", Align: 4, Fields: []ndrreflect.FieldDesc{
+		{Name: "n", Type: prim(ndrreflect.KindInt32)},
+		{Name: "data", Type: &ndrreflect.TypeDesc{Kind: ndrreflect.KindArray, Size: &ndrreflect.Bound{Field: "n"}, Elem: prim(ndrreflect.KindInt32)}},
+	}}
+}
+
+func TestConformantStruct(t *testing.T) {
+	d := confStruct()
+	if err := d.Validate(); err != nil || d.Dims() != 1 {
+		t.Fatal(err, d.Dims())
+	}
+	s := ndrreflect.NewStruct(d)
+	if err := s.SetField("data", []any{int32(5), int32(6)}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ndr.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// size word, n (set from the length), elements.
+	want := []byte{2, 0, 0, 0, 2, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got % x\nwant % x", got, want)
+	}
+	back := ndrreflect.NewStruct(d)
+	if err := ndr.Unmarshal(got, back); err != nil || !reflect.DeepEqual(back, s) {
+		t.Errorf("%v\n%#v\n%#v", err, back, s)
+	}
+}
+
+func TestConformantPlacementIsValidated(t *testing.T) {
+	arr := &ndrreflect.TypeDesc{Kind: ndrreflect.KindArray, Size: &ndrreflect.Bound{Field: "n"}, Elem: prim(ndrreflect.KindInt32)}
+	notLast := &ndrreflect.TypeDesc{Kind: ndrreflect.KindStruct, Name: "X", Fields: []ndrreflect.FieldDesc{
+		{Name: "n", Type: prim(ndrreflect.KindInt32)}, {Name: "a", Type: arr}, {Name: "z", Type: prim(ndrreflect.KindInt32)},
+	}}
+	if err := notLast.Validate(); err == nil {
+		t.Error("a conformant array must end its struct")
+	}
+	noSize := &ndrreflect.TypeDesc{Kind: ndrreflect.KindStruct, Name: "Y", Fields: []ndrreflect.FieldDesc{{Name: "a", Type: arr}}}
+	if err := noSize.Validate(); err == nil {
+		t.Error("the size must be a member")
+	}
+}
+
+func TestStringThroughPointer(t *testing.T) {
+	d := &ndrreflect.TypeDesc{Kind: ndrreflect.KindStruct, Name: "S", Align: 5, Fields: []ndrreflect.FieldDesc{
+		{Name: "s", Type: &ndrreflect.TypeDesc{Kind: ndrreflect.KindPointer, Elem: &ndrreflect.TypeDesc{Kind: ndrreflect.KindString, CharSize: 1, Terminated: true}}},
+	}}
+	s := ndrreflect.NewStruct(d)
+	s.SetField("s", "ab")
+	got, err := ndr.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// referent id; max count 3, offset 0, actual count 3; "ab\0".
+	want := []byte{1, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 'a', 'b', 0}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got % x\nwant % x", got, want)
+	}
+}

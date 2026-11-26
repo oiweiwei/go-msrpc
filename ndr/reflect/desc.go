@@ -32,6 +32,9 @@ const (
 	KindArray
 	// KindPointer is a pointer: the value is the referent, nil is the null pointer.
 	KindPointer
+	// KindString is a string of characters written with the size words by the runtime:
+	// the values are Go strings.
+	KindString
 )
 
 var kindNames = [...]string{
@@ -39,7 +42,7 @@ var kindNames = [...]string{
 	KindInt8: "int8", KindUint8: "uint8", KindInt16: "int16", KindUint16: "uint16",
 	KindInt32: "int32", KindUint32: "uint32", KindInt64: "int64", KindUint64: "uint64",
 	KindFloat32: "float32", KindFloat64: "float64", KindInt3264: "ndr.Int3264", KindUint3264: "ndr.Uint3264",
-	KindStruct: "struct", KindArray: "array", KindPointer: "pointer",
+	KindStruct: "struct", KindArray: "array", KindPointer: "pointer", KindString: "string",
 }
 
 // String function returns the name of the kind; for a primitive, the name of the Go type
@@ -115,6 +118,102 @@ type TypeDesc struct {
 	Elem *TypeDesc
 	// Len is the number of elements of a fixed array.
 	Len int
+	// Size is the number of elements of a conformant array: nil for a fixed array. A conformant
+	// array is either the referent of a pointer, or the last member of a struct.
+	Size *Bound
+
+	// CharSize is the size of a character of a string in bytes: 1 or 2.
+	CharSize int
+	// Terminated is true for a string that ends with a zero character ([string] of the IDL).
+	Terminated bool
+}
+
+// Bound tells the number of elements of a conformant array, from the members of the struct the
+// array belongs to.
+type Bound struct {
+	// Field is the name of the member of the struct that holds the number of elements.
+	Field string
+	// Func computes the number of elements when it is not the plain member (an expression);
+	// it takes precedence over Field.
+	Func func(*Struct) (uint64, error)
+}
+
+// Eval function returns the number of elements for the values of the members of s. A negative
+// member is the large number it becomes when converted to an unsigned one, as in generated code.
+func (b *Bound) Eval(s *Struct) (uint64, error) {
+	if b.Func != nil {
+		return b.Func(s)
+	}
+	if s == nil {
+		return 0, fmt.Errorf("ndr: the size %q of an array is a member of a struct, but there is none", b.Field)
+	}
+	v, ok := s.Field(b.Field)
+	if !ok {
+		return 0, fmt.Errorf("ndr: %s has no member %q, the size of an array", s.desc.name(), b.Field)
+	}
+	return Uint64Of(v)
+}
+
+// Uint64Of function converts a value of an integer kind to uint64 (a negative is
+// sign-extended, as the conversion of Go does); nil is zero.
+func Uint64Of(v any) (uint64, error) {
+	switch x := v.(type) {
+	case nil:
+		return 0, nil
+	case int8:
+		return uint64(x), nil
+	case uint8:
+		return uint64(x), nil
+	case int16:
+		return uint64(x), nil
+	case uint16:
+		return uint64(x), nil
+	case int32:
+		return uint64(x), nil
+	case uint32:
+		return uint64(x), nil
+	case int64:
+		return uint64(x), nil
+	case uint64:
+		return x, nil
+	case ndr.Int3264:
+		return uint64(x), nil
+	case ndr.Uint3264:
+		return uint64(x), nil
+	}
+	return 0, fmt.Errorf("ndr: %T is not an integer", v)
+}
+
+// Dims function returns the number of the size words a conformant struct (one that ends with a
+// conformant array, or with a conformant struct) is preceded by; zero if it is not conformant.
+func (t *TypeDesc) Dims() int {
+	if t.Kind != KindStruct {
+		return 0
+	}
+	i := t.TailIndex()
+	if i < 0 {
+		return 0
+	}
+	switch m := t.Fields[i].Type; {
+	case m == nil:
+		return 0
+	case m.Kind == KindArray && m.Size != nil:
+		return 1
+	case m.Kind == KindStruct:
+		return m.Dims()
+	}
+	return 0
+}
+
+// TailIndex function returns the index of the last member of a struct that is on the wire,
+// or -1.
+func (t *TypeDesc) TailIndex() int {
+	for i := len(t.Fields) - 1; i >= 0; i-- {
+		if !t.Fields[i].Ignore {
+			return i
+		}
+	}
+	return -1
 }
 
 // FieldDesc describes a member of a struct.
@@ -145,6 +244,10 @@ func (t *TypeDesc) New() any {
 		return t.Kind.Zero()
 	case t.Kind == KindStruct:
 		return NewStruct(t)
+	case t.Kind == KindArray && t.Size != nil:
+		return []any(nil)
+	case t.Kind == KindString:
+		return ""
 	case t.Kind == KindArray:
 		a := make([]any, t.Len)
 		for i := range a {
@@ -156,9 +259,12 @@ func (t *TypeDesc) New() any {
 }
 
 // Validate function checks that the descriptor is consistent: every type is complete, the
-// members have unique names. Types that refer to each other (a struct that points to itself)
-// are valid.
-func (t *TypeDesc) Validate() error { return t.validate(map[*TypeDesc]bool{}, t.name()) }
+// members have unique names, the sizes of conformant arrays are members of their struct, a
+// conformant array is where the wire format allows it. Types that refer to each other (a struct
+// that points to itself) are valid.
+func (t *TypeDesc) Validate() error {
+	return t.validate(map[*TypeDesc]bool{}, t.name(), nil, false)
+}
 
 func (t *TypeDesc) name() string {
 	if t == nil {
@@ -170,11 +276,22 @@ func (t *TypeDesc) name() string {
 	return t.Kind.String()
 }
 
-func (t *TypeDesc) validate(seen map[*TypeDesc]bool, at string) error {
+// validate checks the type; scope is the struct the type is a member of (directly, or through
+// pointers and arrays), tail says that the type is its last member.
+func (t *TypeDesc) validate(seen map[*TypeDesc]bool, at string, scope *TypeDesc, tail bool) error {
 
 	if t == nil {
 		return fmt.Errorf("ndr: %s: no type", at)
 	}
+
+	// a type is checked once as a struct; what depends on the place is checked every time.
+	switch {
+	case t.Kind == KindArray && t.Size != nil && !tail:
+		return fmt.Errorf("ndr: %s: a conformant array must be the last member of a struct or be pointed to", at)
+	case t.Kind == KindStruct && t.Dims() > 0 && scope != nil && !tail:
+		return fmt.Errorf("ndr: %s: a conformant struct must be the last member of a struct or be pointed to", at)
+	}
+
 	if seen[t] {
 		return nil
 	}
@@ -184,6 +301,12 @@ func (t *TypeDesc) validate(seen map[*TypeDesc]bool, at string) error {
 	case t.Kind.IsPrimitive():
 		return nil
 
+	case t.Kind == KindString:
+		if t.CharSize != 1 && t.CharSize != 2 {
+			return fmt.Errorf("ndr: %s: a character of %d bytes", at, t.CharSize)
+		}
+		return nil
+
 	case t.Kind == KindStruct:
 		names := make(map[string]bool, len(t.Fields))
 		for _, f := range t.Fields {
@@ -191,10 +314,13 @@ func (t *TypeDesc) validate(seen map[*TypeDesc]bool, at string) error {
 				return fmt.Errorf("ndr: %s: duplicate member %q", at, f.Name)
 			}
 			names[f.Name] = true
+		}
+		last := t.TailIndex()
+		for i, f := range t.Fields {
 			if f.Ignore {
 				continue
 			}
-			if err := f.Type.validate(seen, at+"."+f.Name); err != nil {
+			if err := f.Type.validate(seen, at+"."+f.Name, t, i == last); err != nil {
 				return err
 			}
 		}
@@ -204,7 +330,16 @@ func (t *TypeDesc) validate(seen map[*TypeDesc]bool, at string) error {
 		if t.Len < 0 {
 			return fmt.Errorf("ndr: %s: negative length", at)
 		}
-		return t.Elem.validate(seen, at+"[]")
+		if t.Size != nil {
+			if t.Size.Func == nil && (scope == nil || scope.FieldIndex(t.Size.Field) < 0) {
+				return fmt.Errorf("ndr: %s: the size %q is not a member of the struct", at, t.Size.Field)
+			}
+			if t.Elem != nil && t.Elem.Kind == KindArray && t.Elem.Size != nil {
+				return fmt.Errorf("ndr: %s: an array of conformant arrays is not supported", at)
+			}
+		}
+		// the elements are not the last member of anything.
+		return t.Elem.validate(seen, at+"[]", scope, false)
 
 	case t.Kind == KindPointer:
 		if t.Elem == nil {
@@ -215,7 +350,8 @@ func (t *TypeDesc) validate(seen map[*TypeDesc]bool, at string) error {
 			// and a pointer to a null pointer could not be told apart.
 			return fmt.Errorf("ndr: %s: pointer to a pointer is not supported", at)
 		}
-		return t.Elem.validate(seen, at+"*")
+		// the referent is written on its own, with its own size words.
+		return t.Elem.validate(seen, at+"*", scope, true)
 	}
 
 	return fmt.Errorf("ndr: %s: unsupported kind %s", at, t.Kind)
