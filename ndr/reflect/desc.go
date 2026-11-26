@@ -32,6 +32,8 @@ const (
 	KindArray
 	// KindPointer is a pointer: the value is the referent, nil is the null pointer.
 	KindPointer
+	// KindUnion is a union: the values are *Union.
+	KindUnion
 	// KindString is a string of characters written with the size words by the runtime:
 	// the values are Go strings.
 	KindString
@@ -42,7 +44,7 @@ var kindNames = [...]string{
 	KindInt8: "int8", KindUint8: "uint8", KindInt16: "int16", KindUint16: "uint16",
 	KindInt32: "int32", KindUint32: "uint32", KindInt64: "int64", KindUint64: "uint64",
 	KindFloat32: "float32", KindFloat64: "float64", KindInt3264: "ndr.Int3264", KindUint3264: "ndr.Uint3264",
-	KindStruct: "struct", KindArray: "array", KindPointer: "pointer", KindString: "string",
+	KindStruct: "struct", KindArray: "array", KindPointer: "pointer", KindString: "string", KindUnion: "union",
 }
 
 // String function returns the name of the kind; for a primitive, the name of the Go type
@@ -118,6 +120,22 @@ type TypeDesc struct {
 	Elem *TypeDesc
 	// Len is the number of elements of a fixed array.
 	Len int
+	// Pointer is the kind of a pointer.
+	Pointer PointerKind
+	// Enum is true for a Uint16 or Uint32 that is an enumeration: it is written with WriteEnum.
+	Enum bool
+
+	// Cases are the cases of a union, in the order of the declaration.
+	Cases []CaseDesc
+	// Switch is the type of the discriminant of a union.
+	Switch *TypeDesc
+	// Encapsulated is true for a union that carries its discriminant (the union of the IDL that
+	// has a switch member of its own); false for a union that is a member of a struct, with
+	// the discriminant in another member of it, which SwitchIs names.
+	Encapsulated bool
+	// SwitchIs is the name of the member of the struct that holds the discriminant of
+	// a union that is not encapsulated.
+	SwitchIs string
 	// Size is the number of elements of a conformant array: nil for a fixed array. A conformant
 	// array is either the referent of a pointer, or the last member of a struct.
 	Size *Bound
@@ -129,6 +147,48 @@ type TypeDesc struct {
 	CharSize int
 	// Terminated is true for a string that ends with a zero character ([string] of the IDL).
 	Terminated bool
+}
+
+// PointerKind is the kind of a pointer.
+type PointerKind uint8
+
+const (
+	// PointerUnique is a unique pointer, the default.
+	PointerUnique PointerKind = iota
+	// PointerRef is a reference pointer.
+	PointerRef
+	// PointerFull is a full pointer: the pointers with the same referent id read alias the
+	// referent of the first.
+	PointerFull
+)
+
+// CaseDesc describes a case of a union.
+type CaseDesc struct {
+	// Name is the name of the arm.
+	Name string
+	// Labels are the values of the discriminant that select the case.
+	Labels []int64
+	// Default is true for the case that is selected by any other value.
+	Default bool
+	// Type is the type of the arm; nil if the case has no arm.
+	Type *TypeDesc
+}
+
+// CaseFor function returns the case of a union that the discriminant value selects, nil if none.
+func (t *TypeDesc) CaseFor(sw int64) *CaseDesc {
+	var def *CaseDesc
+	for i := range t.Cases {
+		c := &t.Cases[i]
+		for _, l := range c.Labels {
+			if l == sw {
+				return c
+			}
+		}
+		if c.Default {
+			def = c
+		}
+	}
+	return def
 }
 
 // Bound tells the number of elements of a conformant array, from the members of the struct the
@@ -185,6 +245,15 @@ func Uint64Of(v any) (uint64, error) {
 		return uint64(x), nil
 	}
 	return 0, fmt.Errorf("ndr: %T is not an integer", v)
+}
+
+// Int64Of function converts a value of an integer kind to int64; nil is zero.
+func Int64Of(v any) (int64, error) {
+	if u, ok := v.(uint64); ok {
+		return int64(u), nil
+	}
+	n, err := Uint64Of(v)
+	return int64(n), err
 }
 
 // Dims function returns the number of the size words a conformant struct (one that ends with a
@@ -251,6 +320,8 @@ func (t *TypeDesc) New() any {
 		return []any(nil)
 	case t.Kind == KindString:
 		return ""
+	case t.Kind == KindUnion:
+		return NewUnion(t)
 	case t.Kind == KindArray:
 		a := make([]any, t.Len)
 		for i := range a {
@@ -302,6 +373,9 @@ func (t *TypeDesc) validate(seen map[*TypeDesc]bool, at string, scope *TypeDesc,
 
 	switch {
 	case t.Kind.IsPrimitive():
+		if t.Enum && t.Kind != KindUint16 && t.Kind != KindUint32 {
+			return fmt.Errorf("ndr: %s: an enumeration is a uint16 or a uint32", at)
+		}
 		return nil
 
 	case t.Kind == KindString:
@@ -349,6 +423,25 @@ func (t *TypeDesc) validate(seen map[*TypeDesc]bool, at string, scope *TypeDesc,
 		}
 		// the elements are not the last member of anything.
 		return t.Elem.validate(seen, at+"[]", scope, false)
+
+	case t.Kind == KindUnion:
+		if t.Switch == nil || !t.Switch.Kind.IsPrimitive() || t.Switch.Kind == KindFloat32 || t.Switch.Kind == KindFloat64 {
+			return fmt.Errorf("ndr: %s: the discriminant of a union is an integer", at)
+		}
+		if !t.Encapsulated {
+			if t.SwitchIs == "" || scope == nil || scope.FieldIndex(t.SwitchIs) < 0 {
+				return fmt.Errorf("ndr: %s: the discriminant %q of the union is not a member of the struct", at, t.SwitchIs)
+			}
+		}
+		for _, c := range t.Cases {
+			if c.Type == nil {
+				continue
+			}
+			if err := c.Type.validate(seen, at+"."+c.Name, nil, false); err != nil {
+				return err
+			}
+		}
+		return nil
 
 	case t.Kind == KindPointer:
 		if t.Elem == nil {

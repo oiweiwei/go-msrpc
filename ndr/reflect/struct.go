@@ -55,6 +55,9 @@ func (s *Struct) Set(i int, v any) error {
 
 // Field function returns the value of the member with the name.
 func (s *Struct) Field(name string) (any, bool) {
+	if s == nil {
+		return nil, false
+	}
 	i := s.desc.FieldIndex(name)
 	if i < 0 {
 		return nil, false

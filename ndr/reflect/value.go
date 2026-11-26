@@ -25,6 +25,13 @@ func CheckValue(t *TypeDesc, v any) error {
 		}
 		return nil
 
+	case t.Kind == KindUnion:
+		u, ok := v.(*Union)
+		if !ok || u == nil || u.desc != t {
+			return fmt.Errorf("ndr: %T where a union %s is needed", v, t.name())
+		}
+		return nil
+
 	case t.Kind == KindString:
 		if _, ok := v.(string); !ok {
 			return fmt.Errorf("ndr: %T where a string is needed (%s)", v, t.name())
@@ -100,8 +107,27 @@ func WritePrimitive(w ndr.Writer, k Kind, v any) error {
 	return w.WriteData(v)
 }
 
+// WriteEnum function writes an enumeration value of the kind (Uint16 or Uint32); nil is zero.
+func WriteEnum(w ndr.Writer, k Kind, v any) error {
+	if v == nil {
+		v = k.Zero()
+	}
+	if !IsPrimitiveValue(k, v) {
+		return fmt.Errorf("ndr: %T where %s is needed", v, k)
+	}
+	return w.WriteEnum(v)
+}
+
 // ReadPrimitive function reads a primitive value of the kind.
-func ReadPrimitive(r ndr.Reader, k Kind) (any, error) {
+func ReadPrimitive(r ndr.Reader, k Kind) (any, error) { return readPrimitive(r, k, r.ReadData) }
+
+// ReadEnum function reads an enumeration of the kind (Uint16 or Uint32).
+func ReadEnum(r ndr.Reader, k Kind) (any, error) { return readPrimitive(r, k, r.ReadEnum) }
+
+// ReadSwitch function reads a discriminant of the kind.
+func ReadSwitch(r ndr.Reader, k Kind) (any, error) { return readPrimitive(r, k, r.ReadSwitch) }
+
+func readPrimitive(r ndr.Reader, k Kind, read func(any) error) (any, error) {
 	var (
 		v   any
 		ptr any
@@ -136,7 +162,7 @@ func ReadPrimitive(r ndr.Reader, k Kind) (any, error) {
 	default:
 		return nil, fmt.Errorf("ndr: %s is not a primitive", k)
 	}
-	if err := r.ReadData(ptr); err != nil {
+	if err := read(ptr); err != nil {
 		return nil, err
 	}
 	switch p := ptr.(type) {
@@ -177,7 +203,26 @@ func WriteValue(ctx context.Context, w ndr.Writer, t *TypeDesc, v any, scope *St
 
 	switch {
 	case t.Kind.IsPrimitive():
+		if t.Enum {
+			return WriteEnum(w, t.Kind, v)
+		}
 		return WritePrimitive(w, t.Kind, v)
+
+	case t.Kind == KindUnion:
+		u, _ := v.(*Union)
+		if v == nil {
+			u = NewUnion(t)
+		} else if u == nil || u.desc != t {
+			return fmt.Errorf("ndr: %T where a union %s is needed", v, t.name())
+		}
+		if t.Encapsulated {
+			return u.MarshalNDR(ctx, w)
+		}
+		sw, ok := scope.Field(t.SwitchIs)
+		if !ok {
+			return fmt.Errorf("ndr: the discriminant %q of %s is not a member of the struct", t.SwitchIs, t.name())
+		}
+		return u.MarshalUnion(ctx, w, sw)
 
 	case t.Kind == KindString:
 		s, ok := v.(string)
@@ -311,11 +356,37 @@ func ReadValue(ctx context.Context, r ndr.Reader, t *TypeDesc, dst *any, scope *
 
 	switch {
 	case t.Kind.IsPrimitive():
-		v, err := ReadPrimitive(r, t.Kind)
+		var (
+			v   any
+			err error
+		)
+		if t.Enum {
+			v, err = ReadEnum(r, t.Kind)
+		} else {
+			v, err = ReadPrimitive(r, t.Kind)
+		}
 		if err != nil {
 			return err
 		}
 		*dst = v
+		return nil
+
+	case t.Kind == KindUnion:
+		u := NewUnion(t)
+		if t.Encapsulated {
+			if err := u.UnmarshalNDR(ctx, r); err != nil {
+				return err
+			}
+		} else {
+			if scope == nil {
+				return fmt.Errorf("ndr: the discriminant %q of %s is not a member of the struct", t.SwitchIs, t.name())
+			}
+			sw, _ := scope.Field(t.SwitchIs)
+			if err := u.UnmarshalUnion(ctx, r, sw); err != nil {
+				return err
+			}
+		}
+		*dst = u
 		return nil
 
 	case t.Kind == KindString:
@@ -353,7 +424,17 @@ func ReadValue(ctx context.Context, r ndr.Reader, t *TypeDesc, dst *any, scope *
 		return ReadElems(ctx, r, t, FixSize(t, size, scope), dst, scope)
 
 	case t.Kind == KindPointer:
-		return r.ReadPointerWithHook(dst, ndr.PointerHook{OnNull: func() { *dst = nil }},
+		hook := ndr.PointerHook{OnNull: func() { *dst = nil }}
+		if t.Pointer == PointerFull {
+			// a repeated referent id gives the value that was read for the first.
+			hook.Full = true
+			hook.OnSet = func(first any) {
+				if p, ok := first.(*any); ok && p != nil {
+					*dst = *p
+				}
+			}
+		}
+		return r.ReadPointerWithHook(dst, hook,
 			ndr.UnmarshalNDRFunc(func(ctx context.Context, r ndr.Reader) error {
 				return ReadValue(ctx, r, t.Elem, dst, scope)
 			}))
