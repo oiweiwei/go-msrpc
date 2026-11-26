@@ -206,7 +206,7 @@ func (s *Struct) MarshalNDR(ctx context.Context, w ndr.Writer) error {
 		ctx = context.WithValue(ctx, ndr.SizeInfo, sizeInfo)
 	}
 
-	if t.Align > 1 {
+	if t.Align > 1 && !t.Params {
 		if err := w.WriteAlign(t.Align); err != nil {
 			return err
 		}
@@ -244,6 +244,10 @@ func (s *Struct) MarshalNDR(ctx context.Context, w ndr.Writer) error {
 		} else {
 			err = WriteValue(ctx, w, f.Type, s.vals[i], s)
 		}
+		if err == nil && t.Params {
+			// the referents of the pointers of a parameter follow the parameter.
+			err = w.WriteDeferred()
+		}
 		if err != nil {
 			return fmt.Errorf("%s: %w", f.Name, err)
 		}
@@ -276,7 +280,7 @@ func (s *Struct) UnmarshalNDR(ctx context.Context, r ndr.Reader) error {
 		ctx = context.WithValue(ctx, ndr.SizeInfo, sizeInfo)
 	}
 
-	if t.Align > 1 {
+	if t.Align > 1 && !t.Params {
 		if err := r.ReadAlign(t.Align); err != nil {
 			return err
 		}
@@ -302,6 +306,9 @@ func (s *Struct) UnmarshalNDR(ctx context.Context, r ndr.Reader) error {
 			}
 		} else {
 			err = ReadValue(ctx, r, f.Type, &s.vals[i], s)
+		}
+		if err == nil && t.Params {
+			err = r.ReadDeferred()
 		}
 		if err != nil {
 			return fmt.Errorf("%s: %w", f.Name, err)

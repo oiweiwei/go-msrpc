@@ -115,6 +115,10 @@ type TypeDesc struct {
 	Pad int
 	// Fields are the members of a struct, in the order of the wire.
 	Fields []FieldDesc
+	// Params is true for the struct that is the message of an operation: its members are the
+	// parameters, each of them is written on its own (a conformant array is written in
+	// place, the referents of its pointers follow it), the struct itself has no alignment.
+	Params bool
 
 	// Elem is the type of the elements of an array, or of the referent of a pointer.
 	Elem *TypeDesc
@@ -259,7 +263,7 @@ func Int64Of(v any) (int64, error) {
 // Dims function returns the number of the size words a conformant struct (one that ends with a
 // conformant array, or with a conformant struct) is preceded by; zero if it is not conformant.
 func (t *TypeDesc) Dims() int {
-	if t.Kind != KindStruct {
+	if t.Kind != KindStruct || t.Params {
 		return 0
 	}
 	i := t.TailIndex()
@@ -397,7 +401,9 @@ func (t *TypeDesc) validate(seen map[*TypeDesc]bool, at string, scope *TypeDesc,
 			if f.Ignore {
 				continue
 			}
-			if err := f.Type.validate(seen, at+"."+f.Name, t, i == last); err != nil {
+			// every parameter of a message is a top-level value, a conformant array in it is
+			// written in place.
+			if err := f.Type.validate(seen, at+"."+f.Name, t, i == last || t.Params); err != nil {
 				return err
 			}
 		}
