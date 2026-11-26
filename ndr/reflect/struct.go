@@ -130,15 +130,20 @@ func (s *Struct) PreparePayload() error {
 			continue
 		}
 
-		j := s.desc.FieldIndex(t.Size.Field)
-		if n, err := Uint64Of(s.vals[j]); err != nil || n != 0 {
-			continue
+		for _, b := range []*Bound{t.Size, t.Length} {
+			if b == nil || b.Func != nil {
+				continue
+			}
+			j := s.desc.FieldIndex(b.Field)
+			if n, err := Uint64Of(s.vals[j]); err != nil || n != 0 {
+				continue
+			}
+			size, err := FromUint64(s.desc.Fields[j].Type, uint64(len(a)))
+			if err != nil {
+				return err
+			}
+			s.vals[j] = size
 		}
-		size, err := FromUint64(s.desc.Fields[j].Type, uint64(len(a)))
-		if err != nil {
-			return err
-		}
-		s.vals[j] = size
 	}
 	return nil
 }
@@ -217,7 +222,22 @@ func (s *Struct) MarshalNDR(ctx context.Context, w ndr.Writer) error {
 		if i == tail && f.Type.Kind == KindArray {
 			// the size of the array that ends the struct was written in front of it.
 			a, _ := s.vals[i].([]any)
-			err = WriteElems(ctx, w, f.Type, a, sizeInfo[0], s)
+			if f.Type.Length != nil {
+				// the length that is sent is not more than the size, and it becomes the
+				// size of the elements.
+				var length uint64
+				if length, err = f.Type.Length.Eval(s); err == nil {
+					if length > sizeInfo[0] {
+						length = sizeInfo[0]
+					} else {
+						sizeInfo[0] = length
+					}
+					err = WriteVarying(w, length)
+				}
+			}
+			if err == nil {
+				err = WriteElems(ctx, w, f.Type, a, sizeInfo[0], s)
+			}
 		} else {
 			err = WriteValue(ctx, w, f.Type, s.vals[i], s)
 		}
@@ -270,7 +290,13 @@ func (s *Struct) UnmarshalNDR(ctx context.Context, r ndr.Reader) error {
 		}
 		var err error
 		if i == tail && f.Type.Kind == KindArray {
-			err = ReadElems(ctx, r, f.Type, FixSize(f.Type, sizeInfo[0], s), &s.vals[i], s)
+			size := FixSize(f.Type, sizeInfo[0], s)
+			if f.Type.Length != nil {
+				size, err = ReadVarying(r)
+			}
+			if err == nil {
+				err = ReadElems(ctx, r, f.Type, size, &s.vals[i], s)
+			}
 		} else {
 			err = ReadValue(ctx, r, f.Type, &s.vals[i], s)
 		}

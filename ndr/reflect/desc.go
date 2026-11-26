@@ -121,6 +121,9 @@ type TypeDesc struct {
 	// Size is the number of elements of a conformant array: nil for a fixed array. A conformant
 	// array is either the referent of a pointer, or the last member of a struct.
 	Size *Bound
+	// Length is the number of the elements of a conformant array that are transmitted (length_is),
+	// nil if all of Size are: the offset and the length are written in front of the elements.
+	Length *Bound
 
 	// CharSize is the size of a character of a string in bytes: 1 or 2.
 	CharSize int
@@ -329,6 +332,12 @@ func (t *TypeDesc) validate(seen map[*TypeDesc]bool, at string, scope *TypeDesc,
 	case t.Kind == KindArray:
 		if t.Len < 0 {
 			return fmt.Errorf("ndr: %s: negative length", at)
+		}
+		if t.Length != nil && t.Size == nil {
+			return fmt.Errorf("ndr: %s: a varying array that is not conformant is not supported", at)
+		}
+		if t.Length != nil && t.Length.Func == nil && (scope == nil || scope.FieldIndex(t.Length.Field) < 0) {
+			return fmt.Errorf("ndr: %s: the length %q is not a member of the struct", at, t.Length.Field)
 		}
 		if t.Size != nil {
 			if t.Size.Func == nil && (scope == nil || scope.FieldIndex(t.Size.Field) < 0) {

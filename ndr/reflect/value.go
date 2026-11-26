@@ -213,6 +213,19 @@ func WriteValue(ctx context.Context, w ndr.Writer, t *TypeDesc, v any, scope *St
 		if err := w.WriteSize(size); err != nil {
 			return err
 		}
+		if t.Length != nil {
+			length, err := t.Length.Eval(scope)
+			if err != nil {
+				return err
+			}
+			if length > size {
+				length = size
+			}
+			if err := WriteVarying(w, length); err != nil {
+				return err
+			}
+			size = length
+		}
 		return WriteElems(ctx, w, t, a, size, scope)
 
 	case t.Kind == KindPointer:
@@ -329,6 +342,14 @@ func ReadValue(ctx context.Context, r ndr.Reader, t *TypeDesc, dst *any, scope *
 		if err := r.ReadSize(&size); err != nil {
 			return err
 		}
+		if t.Length != nil {
+			// what follows is the number of the elements that were sent.
+			length, err := ReadVarying(r)
+			if err != nil {
+				return err
+			}
+			return ReadElems(ctx, r, t, length, dst, scope)
+		}
 		return ReadElems(ctx, r, t, FixSize(t, size, scope), dst, scope)
 
 	case t.Kind == KindPointer:
@@ -339,6 +360,25 @@ func ReadValue(ctx context.Context, r ndr.Reader, t *TypeDesc, dst *any, scope *
 	}
 
 	return fmt.Errorf("ndr: unsupported kind %s", t.Kind)
+}
+
+// WriteVarying function writes the offset (zero) and the length of the transmitted elements of
+// a varying array.
+func WriteVarying(w ndr.Writer, length uint64) error {
+	if err := w.WriteSize(0); err != nil {
+		return err
+	}
+	return w.WriteSize(length)
+}
+
+// ReadVarying function reads the offset and the length of a varying array and returns the
+// length; the offset is not used: the elements are read from the beginning.
+func ReadVarying(r ndr.Reader) (uint64, error) {
+	var offset, length uint64
+	if err := r.ReadSize(&offset); err != nil {
+		return 0, err
+	}
+	return length, r.ReadSize(&length)
 }
 
 // FixSize function returns the size of a conformant array that was read: in the opaque mode the
