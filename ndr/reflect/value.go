@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"github.com/oiweiwei/go-msrpc/ndr"
+	"strings"
+	"unicode/utf16"
 )
 
 // CheckValue function checks that v is a value of the type: a Go primitive of the exact type
@@ -319,6 +321,9 @@ func WriteElems(ctx context.Context, w ndr.Writer, t *TypeDesc, a []any, size ui
 // WriteString function writes a string (the size words and the characters) with the helpers of
 // the runtime.
 func WriteString(ctx context.Context, w ndr.Writer, t *TypeDesc, s string) error {
+	if t.StrLen > 0 {
+		return writeFixedString(w, t, s)
+	}
 	switch {
 	case t.CharSize == 2 && t.Terminated:
 		return ndr.WriteUTF16NString(ctx, w, s)
@@ -332,6 +337,9 @@ func WriteString(ctx context.Context, w ndr.Writer, t *TypeDesc, s string) error
 
 // ReadString function reads a string, see WriteString.
 func ReadString(ctx context.Context, r ndr.Reader, t *TypeDesc) (string, error) {
+	if t.StrLen > 0 {
+		return readFixedString(r, t)
+	}
 	var (
 		s   string
 		err error
@@ -487,4 +495,81 @@ func ReadElems(ctx context.Context, r ndr.Reader, t *TypeDesc, size uint64, dst 
 	}
 	*dst = a
 	return nil
+}
+
+// writeFixedString writes the string of a fixed array of characters: a varying string, the offset
+// (zero), the number of characters that follow with the terminator, then the characters. The
+// string ends at its first zero character and is cut to what the array holds, the terminator
+// included.
+func writeFixedString(w ndr.Writer, t *TypeDesc, s string) error {
+
+	if i := strings.IndexByte(s, 0); i >= 0 {
+		s = s[:i]
+	}
+
+	var wide []uint16
+	var narrow []byte
+	n := 0
+	if t.CharSize == 2 {
+		wide = utf16.Encode([]rune(s))
+		if len(wide) > t.StrLen-1 {
+			wide = wide[:t.StrLen-1]
+		}
+		wide = append(wide, 0)
+		n = len(wide)
+	} else {
+		narrow = []byte(s)
+		if len(narrow) > t.StrLen-1 {
+			narrow = narrow[:t.StrLen-1]
+		}
+		narrow = append(narrow, 0)
+		n = len(narrow)
+	}
+
+	if err := WriteVarying(w, uint64(n)); err != nil {
+		return err
+	}
+	for i := 0; i < n; i++ {
+		var err error
+		if t.CharSize == 2 {
+			err = w.WriteData(wide[i])
+		} else {
+			err = w.WriteData(narrow[i])
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readFixedString reads the string of a fixed array of characters, see writeFixedString: as many
+// characters as the length says, without the terminators.
+func readFixedString(r ndr.Reader, t *TypeDesc) (string, error) {
+
+	n, err := ReadVarying(r)
+	if err != nil {
+		return "", err
+	}
+	if n > uint64(r.Len()) {
+		return "", fmt.Errorf("ndr: buffer overflow for size %d of a string (%s)", n, t.name())
+	}
+
+	if t.CharSize == 2 {
+		buf := make([]uint16, n)
+		for i := range buf {
+			if err := r.ReadData(&buf[i]); err != nil {
+				return "", err
+			}
+		}
+		return strings.TrimRight(string(utf16.Decode(buf)), ndr.ZeroString), nil
+	}
+
+	buf := make([]byte, n)
+	for i := range buf {
+		if err := r.ReadData(&buf[i]); err != nil {
+			return "", err
+		}
+	}
+	return strings.TrimRight(string(buf), ndr.ZeroString), nil
 }

@@ -149,6 +149,11 @@ type TypeDesc struct {
 
 	// CharSize is the size of a character of a string in bytes: 1 or 2.
 	CharSize int
+	// StrLen is the size in characters of the fixed array of characters that a string is the value
+	// of ([string] char name[8]): the terminator included. The string is a varying string, written
+	// with an offset and the number of characters that follow. Zero if the string is not in an
+	// array of its own, and the runtime writes it with the size words it needs.
+	StrLen int
 	// Terminated is true for a string that ends with a zero character ([string] of the IDL).
 	Terminated bool
 }
@@ -385,6 +390,9 @@ func (t *TypeDesc) validate(seen map[*TypeDesc]bool, at string, scope *TypeDesc,
 	case t.Kind == KindString:
 		if t.CharSize != 1 && t.CharSize != 2 {
 			return fmt.Errorf("ndr: %s: a character of %d bytes", at, t.CharSize)
+		}
+		if t.StrLen < 0 || (t.StrLen > 0 && !t.Terminated) {
+			return fmt.Errorf("ndr: %s: a fixed string is terminated and has room for the terminator", at)
 		}
 		return nil
 
