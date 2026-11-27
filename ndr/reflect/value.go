@@ -45,7 +45,7 @@ func CheckValue(t *TypeDesc, v any) error {
 		if !ok {
 			return fmt.Errorf("ndr: %T where an array %s is needed", v, t.name())
 		}
-		if t.Size == nil && len(a) != t.Len {
+		if t.Size == nil && t.Length == nil && len(a) != t.Len {
 			return fmt.Errorf("ndr: array of %d elements where %d are needed (%s)", len(a), t.Len, t.name())
 		}
 		for i := range a {
@@ -247,6 +247,20 @@ func WriteValue(ctx context.Context, w ndr.Writer, t *TypeDesc, v any, scope *St
 		if v != nil && !ok {
 			return fmt.Errorf("ndr: %T where an array %s is needed", v, t.name())
 		}
+		if t.Size == nil && t.Length != nil {
+			// a fixed array that is varying: the length is not more than the size.
+			length, err := t.Length.Eval(scope)
+			if err != nil {
+				return err
+			}
+			if length > uint64(t.Len) {
+				length = uint64(t.Len)
+			}
+			if err := WriteVarying(w, length); err != nil {
+				return err
+			}
+			return WriteElems(ctx, w, t, a, length, scope)
+		}
 		if t.Size == nil {
 			if len(a) != t.Len {
 				return fmt.Errorf("ndr: array of %d elements where %d are needed (%s)", len(a), t.Len, t.name())
@@ -414,6 +428,13 @@ func ReadValue(ctx context.Context, r ndr.Reader, t *TypeDesc, dst *any, scope *
 		return nil
 
 	case t.Kind == KindArray:
+		if t.Size == nil && t.Length != nil {
+			length, err := ReadVarying(r)
+			if err != nil {
+				return err
+			}
+			return ReadElems(ctx, r, t, length, dst, scope)
+		}
 		if t.Size == nil {
 			return ReadElems(ctx, r, t, uint64(t.Len), dst, scope)
 		}

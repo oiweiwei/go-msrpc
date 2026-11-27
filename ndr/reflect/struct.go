@@ -129,7 +129,7 @@ func (s *Struct) PreparePayload() error {
 			continue
 		}
 		a, ok := v.([]any)
-		if t.Kind != KindArray || t.Size == nil || t.Size.Func != nil || !ok || a == nil {
+		if t.Kind != KindArray || (t.Size == nil && t.Length == nil) || !ok || a == nil {
 			continue
 		}
 

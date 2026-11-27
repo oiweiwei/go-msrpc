@@ -143,8 +143,9 @@ type TypeDesc struct {
 	// Size is the number of elements of a conformant array: nil for a fixed array. A conformant
 	// array is either the referent of a pointer, or the last member of a struct.
 	Size *Bound
-	// Length is the number of the elements of a conformant array that are transmitted (length_is),
-	// nil if all of Size are: the offset and the length are written in front of the elements.
+	// Length is the number of the elements of an array that are transmitted (length_is): a varying
+	// array, conformant (Size) or fixed (Len), nil if all of its elements are; the offset and the length
+	// are written in front of the elements, the length is cut at the size.
 	Length *Bound
 
 	// CharSize is the size of a character of a string in bytes: 1 or 2.
@@ -325,7 +326,7 @@ func (t *TypeDesc) New() any {
 		return t.Kind.Zero()
 	case t.Kind == KindStruct:
 		return NewStruct(t)
-	case t.Kind == KindArray && t.Size != nil:
+	case t.Kind == KindArray && (t.Size != nil || t.Length != nil):
 		return []any(nil)
 	case t.Kind == KindString:
 		return ""
@@ -421,8 +422,8 @@ func (t *TypeDesc) validate(seen map[*TypeDesc]bool, at string, scope *TypeDesc,
 		if t.Len < 0 {
 			return fmt.Errorf("ndr: %s: negative length", at)
 		}
-		if t.Length != nil && t.Size == nil {
-			return fmt.Errorf("ndr: %s: a varying array that is not conformant is not supported", at)
+		if t.Length != nil && t.Size == nil && t.Len <= 0 {
+			return fmt.Errorf("ndr: %s: a varying array has a size, fixed or conformant", at)
 		}
 		if t.Length != nil && t.Length.Func == nil && (scope == nil || scope.FieldIndex(t.Length.Field) < 0) {
 			return fmt.Errorf("ndr: %s: the length %q is not a member of the struct", at, t.Length.Field)
