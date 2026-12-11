@@ -51,6 +51,9 @@ type transport struct {
 	// The close function and wait group.
 	close     func()
 	closeWait *sync.WaitGroup
+	// The parent connection and the transport can both initiate shutdown.
+	shutdownOnce sync.Once
+	shutdownErr  error
 	// The transport connection.
 	conn *conn
 }
@@ -613,27 +616,21 @@ func (t *transport) readPacket(ctx context.Context, call Call, pkt *Packet) (*Pa
 }
 
 func (t *transport) shutdown(ctx context.Context) error {
+	t.shutdownOnce.Do(func() {
+		if t.IsBinded() {
+			t.logger.Debug().Msg("closing sender/receiver loops")
+			t.close()
+			t.closeWait.Wait()
+			t.logger.Debug().Msg("closing sender/receiver loops done")
+		}
 
-	if !t.IsBinded() {
-		return nil
-	}
-
-	t.logger.Debug().Msg("closing sender/receiver loops")
-	// close sender/receiver.
-	t.close()
-	// wait for sender/receiver done.
-	t.closeWait.Wait()
-	t.logger.Debug().Msg("closing sender/receiver loops done")
-
-	t.logger.Debug().Msg("closing connection")
-
-	// close underlying connection.
-	if err := t.cc.Close(); err != nil {
-		t.logger.Error().Err(err).Msg("close connection error")
-		return err
-	}
-
-	return nil
+		t.logger.Debug().Msg("closing connection")
+		t.shutdownErr = t.cc.Close()
+		if t.shutdownErr != nil {
+			t.logger.Error().Err(t.shutdownErr).Msg("close connection error")
+		}
+	})
+	return t.shutdownErr
 }
 
 func (t *transport) asyncClose(ctx context.Context, err error) error {
