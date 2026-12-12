@@ -30,8 +30,8 @@ type clientConn struct {
 	verify *VerificationTrailer
 	// The communication channel.
 	transport *transport
-	// The receive/transmit buffers.
-	buffer []byte
+	// Fragment buffers shared by the presentation contexts of this bind.
+	buffers *sync.Pool
 	// The subconnections (connection negotiated with
 	// the same bind instruction).
 	subs []*clientConn
@@ -192,6 +192,11 @@ func (c *clientConn) invoke(ctx context.Context, op Operation, opts ...CallOptio
 
 	c.logger.Debug().Uint32("call_id", call.ID()).Interface("in", op).Msg("operation input")
 
+	// Ready releases the transport before response decoding finishes. Keep
+	// a private buffer for all fragments until both body streams close.
+	buf := c.buffers.Get().(*[]byte)
+	defer c.buffers.Put(buf)
+
 	pkt := &Packet{
 		Header: Header{
 			PacketFlags: PacketFlagFirstFrag | FlagObjectUUID(obj),
@@ -212,7 +217,7 @@ func (c *clientConn) invoke(ctx context.Context, op Operation, opts ...CallOptio
 		// allocate auth_data.
 		pkt.AuthData = make([]byte, c.security.AuthLength(ctx, pkt))
 		// encode packet fragment.
-		if err = c.WritePacket(ctx, call, pkt); err != nil {
+		if err = c.WritePacket(ctx, call, pkt, *buf); err != nil {
 			return fmt.Errorf("request: %w", err)
 		}
 		// clear the first frag.
@@ -227,7 +232,7 @@ func (c *clientConn) invoke(ctx context.Context, op Operation, opts ...CallOptio
 
 	for pkt.Body = bodyReader; !pkt.IsLastFrag(); {
 		// decode packet fragment.
-		if pkt, err = c.ReadPacket(ctx, call, pkt); err != nil {
+		if pkt, err = c.ReadPacket(ctx, call, pkt, *buf); err != nil {
 			return fmt.Errorf("response: %w", err)
 		}
 	}
@@ -290,8 +295,8 @@ func (c *clientConn) Unwrap(ctx context.Context, hdr Header, raw []byte, call Ca
 }
 
 // WritePacket function encodes, encrypts/signs and sends the packet to the server.
-func (c *clientConn) WritePacket(ctx context.Context, call Call, pkt *Packet) error {
-	if err := c.writePacket(ctx, call, pkt); err != nil {
+func (c *clientConn) WritePacket(ctx context.Context, call Call, pkt *Packet, buf []byte) error {
+	if err := c.writePacket(ctx, call, pkt, buf); err != nil {
 		if terr := c.transport.HasErr(); terr != nil {
 			err = terr
 		}
@@ -302,24 +307,24 @@ func (c *clientConn) WritePacket(ctx context.Context, call Call, pkt *Packet) er
 	return nil
 }
 
-func (c *clientConn) writePacket(ctx context.Context, call Call, pkt *Packet) error {
+func (c *clientConn) writePacket(ctx context.Context, call Call, pkt *Packet, buf []byte) error {
 
 	pkt.Header.CallID = call.ID()
 
 	c.logger.Debug().EmbedObject(pkt.Header).EmbedObject(pkt.PDU).Msg("writing packet")
 
-	if err := c.transport.EncodePacket(ctx, pkt, c.buffer); err != nil {
+	if err := c.transport.EncodePacket(ctx, pkt, buf); err != nil {
 		return fmt.Errorf("encode packet: %w", err)
 	}
 
-	if err := c.Wrap(ctx, pkt.Header, c.buffer, call); err != nil {
+	if err := c.Wrap(ctx, pkt.Header, buf, call); err != nil {
 		return fmt.Errorf("wrap packet: %w", err)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, c.transport.settings.Timeout)
 	defer cancel()
 
-	if err := call.WriteBuffer(ctx, pkt.Header, c.buffer); err != nil {
+	if err := call.WriteBuffer(ctx, pkt.Header, buf); err != nil {
 		return fmt.Errorf("write buffer: %w", err)
 	}
 
@@ -330,9 +335,9 @@ func (c *clientConn) writePacket(ctx context.Context, call Call, pkt *Packet) er
 
 // ReadPacket function reads, decrypts/verifies signature, and decodes the
 // packet retrieved from the server.
-func (c *clientConn) ReadPacket(ctx context.Context, call Call, pkt *Packet) (*Packet, error) {
+func (c *clientConn) ReadPacket(ctx context.Context, call Call, pkt *Packet, buf []byte) (*Packet, error) {
 
-	pkt, err := c.readPacket(ctx, call, pkt)
+	pkt, err := c.readPacket(ctx, call, pkt, buf)
 	if err != nil {
 		if terr := c.transport.HasErr(); terr != nil {
 			err = terr
@@ -346,23 +351,23 @@ func (c *clientConn) ReadPacket(ctx context.Context, call Call, pkt *Packet) (*P
 }
 
 // readPacket.
-func (c *clientConn) readPacket(ctx context.Context, call Call, pkt *Packet) (*Packet, error) {
+func (c *clientConn) readPacket(ctx context.Context, call Call, pkt *Packet, buf []byte) (*Packet, error) {
 
 	ctx, cancel := context.WithTimeout(ctx, c.transport.settings.Timeout)
 	defer cancel()
 
-	hdr, err := call.ReadBuffer(ctx, c.buffer)
+	hdr, err := call.ReadBuffer(ctx, buf)
 	if err != nil {
 		return nil, fmt.Errorf("read buffer: %w", err)
 	}
 
 	c.logger.Debug().EmbedObject(hdr).Msg("reading packet")
 
-	if err := c.Unwrap(ctx, hdr, c.buffer, call); err != nil {
+	if err := c.Unwrap(ctx, hdr, buf, call); err != nil {
 		return nil, fmt.Errorf("unwrap packet: %w", err)
 	}
 
-	if pkt, err = c.transport.DecodePacket(ctx, pkt, c.buffer); err != nil {
+	if pkt, err = c.transport.DecodePacket(ctx, pkt, buf); err != nil {
 		return nil, fmt.Errorf("decode packet: %w", err)
 	}
 
