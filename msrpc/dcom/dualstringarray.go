@@ -48,7 +48,7 @@ func (o *DualStringArray) MarshalJSON() ([]byte, error) {
 
 func (o *DualStringArray) GetSecurityBindings() []*SecurityBinding {
 
-	if o == nil {
+	if o == nil || int(o.SecurityOffset) > len(o.StringArray) {
 		return nil
 	}
 
@@ -56,8 +56,11 @@ func (o *DualStringArray) GetSecurityBindings() []*SecurityBinding {
 
 	for buf := o.StringArray[o.SecurityOffset:]; len(buf) > 2; {
 		i := 2
-		for buf[i] != 0x0000 && i < len(buf) {
+		for i < len(buf) && buf[i] != 0x0000 {
 			i++
+		}
+		if i == len(buf) {
+			break
 		}
 		ret, buf = append(ret, &SecurityBinding{
 			AuthnType:     buf[0],
@@ -101,7 +104,7 @@ func (o *DualStringArray) GetProtocolSequences() []uint16 {
 // dual string array structure.
 func (o *DualStringArray) GetStringBindings() []*StringBinding {
 
-	if o == nil {
+	if o == nil || int(o.SecurityOffset) > len(o.StringArray) {
 		return nil
 	}
 
@@ -109,8 +112,11 @@ func (o *DualStringArray) GetStringBindings() []*StringBinding {
 
 	for buf := o.StringArray[:o.SecurityOffset]; len(buf) > 1; {
 		i := 1
-		for buf[i] != 0x0000 && i < len(buf) {
+		for i < len(buf) && buf[i] != 0x0000 {
 			i++
+		}
+		if i == len(buf) {
+			break
 		}
 		ret, buf = append(ret, &StringBinding{
 			TowerID:     buf[0],
