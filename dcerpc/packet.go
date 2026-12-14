@@ -32,10 +32,22 @@ type Packet struct {
 	Body *Body
 	// Auth token.
 	AuthData []byte
+	// Client storage for all fragments of one invocation. raw is the
+	// view of the current fragment and can be shorter than this buffer.
+	fragmentBuf []byte
 	// Raw data.
 	raw []byte
 	// stub start and stub end.
 	start, end int
+}
+
+func (p *Packet) fragmentBuffer(size int) []byte {
+	// Direct ReadPacket and WritePacket callers can supply their own Packet
+	// without a buffer borrowed by clientConn.invoke.
+	if len(p.fragmentBuf) < size {
+		p.fragmentBuf = make([]byte, size)
+	}
+	return p.fragmentBuf[:size]
 }
 
 func (p *Packet) Unset(flag PacketFlag) {

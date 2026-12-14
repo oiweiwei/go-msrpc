@@ -84,3 +84,81 @@ func TestConcurrentInvokeKeepsResponseBuffer(t *testing.T) {
 		}
 	})
 }
+
+type fragmentedResponse struct {
+	echoOperation
+	words [3]uint32
+}
+
+func (op *fragmentedResponse) UnmarshalNDRResponse(_ context.Context, r ndr.Reader) error {
+	for i := range op.words {
+		if err := r.ReadData(&op.words[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestClientPacketMethodsAcrossFragments(t *testing.T) {
+	ctx := t.Context()
+	settings := NewTransport()
+	tr := &transport{settings: &settings}
+	conn := tr.makeConn(&option{
+		Security:      &Security{},
+		Presentations: []*Presentation{{TransferSyntax: TransferNDRSyntaxV2_0}},
+	})
+	wire := &call{
+		xmit: make([]byte, settings.MaxXmitFrag),
+		recv: make([]byte, settings.MaxRecvFrag),
+		inQ:  make(chan error, 1),
+		outQ: make(chan Header, 1),
+	}
+
+	// A caller can construct a Packet outside Invoke. The first response
+	// fragment is larger than the preceding request.
+	op := &fragmentedResponse{}
+	pkt := &Packet{
+		Header: Header{PacketFlags: PacketFlagFirstFrag},
+		PDU:    &Request{},
+		Body:   conn.BodyWriter(ctx, op),
+	}
+	defer pkt.Body.Close()
+	wire.inQ <- nil
+	if err := conn.WritePacket(ctx, wire, pkt); err != nil {
+		t.Fatal(err)
+	}
+	hdr := <-wire.outQ
+	hdr.PacketType = PacketTypeResponse
+	pkt.Body = conn.BodyReader(ctx, op)
+	defer pkt.Body.Close()
+	readFragment := func(flags PacketFlag, words ...uint32) {
+		t.Helper()
+		hdr.PacketFlags = flags
+		hdr.FragLength = uint16(HeaderSize + 8 + 4*len(words))
+		w := ndr.NDR20(wire.recv)
+		if err := hdr.WriteTo(ctx, w); err != nil {
+			t.Fatal(err)
+		}
+		if err := (&Response{}).WriteTo(ctx, w); err != nil {
+			t.Fatal(err)
+		}
+		for _, word := range words {
+			if err := w.WriteData(word); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wire.outQ <- hdr
+		if _, err := conn.ReadPacket(ctx, wire, pkt); err != nil {
+			t.Fatal(err)
+		}
+		<-wire.inQ
+		if pkt.Len() != int(hdr.FragLength) {
+			t.Fatalf("got fragment length %d, want %d", pkt.Len(), hdr.FragLength)
+		}
+	}
+	readFragment(PacketFlagFirstFrag, 1, 2)
+	readFragment(PacketFlagLastFrag, 3)
+	if op.words != [3]uint32{1, 2, 3} {
+		t.Fatalf("got response %v, want [1 2 3]", op.words)
+	}
+}

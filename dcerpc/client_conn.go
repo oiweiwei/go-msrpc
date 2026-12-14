@@ -208,6 +208,7 @@ func (c *clientConn) invoke(ctx context.Context, op Operation, opts ...CallOptio
 		},
 		VerificationTrailer: c.verify.VerificationTrailer(),
 		SecurityTrailer:     c.security.SecurityTrailer(),
+		fragmentBuf:         *buf,
 	}
 
 	bodyWriter := c.BodyWriter(ctx, op)
@@ -217,7 +218,7 @@ func (c *clientConn) invoke(ctx context.Context, op Operation, opts ...CallOptio
 		// allocate auth_data.
 		pkt.AuthData = make([]byte, c.security.AuthLength(ctx, pkt))
 		// encode packet fragment.
-		if err = c.WritePacket(ctx, call, pkt, *buf); err != nil {
+		if err = c.WritePacket(ctx, call, pkt); err != nil {
 			return fmt.Errorf("request: %w", err)
 		}
 		// clear the first frag.
@@ -232,7 +233,7 @@ func (c *clientConn) invoke(ctx context.Context, op Operation, opts ...CallOptio
 
 	for pkt.Body = bodyReader; !pkt.IsLastFrag(); {
 		// decode packet fragment.
-		if pkt, err = c.ReadPacket(ctx, call, pkt, *buf); err != nil {
+		if pkt, err = c.ReadPacket(ctx, call, pkt); err != nil {
 			return fmt.Errorf("response: %w", err)
 		}
 	}
@@ -295,8 +296,8 @@ func (c *clientConn) Unwrap(ctx context.Context, hdr Header, raw []byte, call Ca
 }
 
 // WritePacket function encodes, encrypts/signs and sends the packet to the server.
-func (c *clientConn) WritePacket(ctx context.Context, call Call, pkt *Packet, buf []byte) error {
-	if err := c.writePacket(ctx, call, pkt, buf); err != nil {
+func (c *clientConn) WritePacket(ctx context.Context, call Call, pkt *Packet) error {
+	if err := c.writePacket(ctx, call, pkt); err != nil {
 		if terr := c.transport.HasErr(); terr != nil {
 			err = terr
 		}
@@ -307,12 +308,13 @@ func (c *clientConn) WritePacket(ctx context.Context, call Call, pkt *Packet, bu
 	return nil
 }
 
-func (c *clientConn) writePacket(ctx context.Context, call Call, pkt *Packet, buf []byte) error {
+func (c *clientConn) writePacket(ctx context.Context, call Call, pkt *Packet) error {
 
 	pkt.Header.CallID = call.ID()
 
 	c.logger.Debug().EmbedObject(pkt.Header).EmbedObject(pkt.PDU).Msg("writing packet")
 
+	buf := pkt.fragmentBuffer(c.transport.settings.FragmentSize())
 	if err := c.transport.EncodePacket(ctx, pkt, buf); err != nil {
 		return fmt.Errorf("encode packet: %w", err)
 	}
@@ -335,9 +337,9 @@ func (c *clientConn) writePacket(ctx context.Context, call Call, pkt *Packet, bu
 
 // ReadPacket function reads, decrypts/verifies signature, and decodes the
 // packet retrieved from the server.
-func (c *clientConn) ReadPacket(ctx context.Context, call Call, pkt *Packet, buf []byte) (*Packet, error) {
+func (c *clientConn) ReadPacket(ctx context.Context, call Call, pkt *Packet) (*Packet, error) {
 
-	pkt, err := c.readPacket(ctx, call, pkt, buf)
+	pkt, err := c.readPacket(ctx, call, pkt)
 	if err != nil {
 		if terr := c.transport.HasErr(); terr != nil {
 			err = terr
@@ -351,11 +353,12 @@ func (c *clientConn) ReadPacket(ctx context.Context, call Call, pkt *Packet, buf
 }
 
 // readPacket.
-func (c *clientConn) readPacket(ctx context.Context, call Call, pkt *Packet, buf []byte) (*Packet, error) {
+func (c *clientConn) readPacket(ctx context.Context, call Call, pkt *Packet) (*Packet, error) {
 
 	ctx, cancel := context.WithTimeout(ctx, c.transport.settings.Timeout)
 	defer cancel()
 
+	buf := pkt.fragmentBuffer(c.transport.settings.FragmentSize())
 	hdr, err := call.ReadBuffer(ctx, buf)
 	if err != nil {
 		return nil, fmt.Errorf("read buffer: %w", err)
