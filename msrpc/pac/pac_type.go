@@ -44,6 +44,10 @@ func (p *PAC) Unmarshal(b []byte) error {
 
 	for _, buffer := range pac.Buffers {
 
+		if !bufferInRange(b, buffer) {
+			return fmt.Errorf("unmarshal_pac: buffer %d out of range", buffer.Type)
+		}
+
 		b := b[buffer.Offset : buffer.Offset+uint64(buffer.BufferLength)]
 
 		if len(b) == 0 {
@@ -160,6 +164,12 @@ func IsSignatureBuffer(buffer *PACInfoBuffer) bool {
 	return false
 }
 
+// bufferInRange reports whether the buffer lies inside b without wrapping the uint64 sum.
+func bufferInRange(b []byte, buf *PACInfoBuffer) bool {
+	n := uint64(len(b))
+	return buf.Offset <= n && uint64(buf.BufferLength) <= n-buf.Offset
+}
+
 // FillInSignatureData function fills the signature data in the buffer.
 func FillInSignatureData(b []byte, sign *PACInfoBuffer, data []byte) ([]byte, error) {
 
@@ -167,7 +177,7 @@ func FillInSignatureData(b []byte, sign *PACInfoBuffer, data []byte) ([]byte, er
 		return b, nil
 	}
 
-	if len(b) < int(sign.Offset+uint64(sign.BufferLength)) {
+	if !bufferInRange(b, sign) {
 		return nil, fmt.Errorf("fill_signature_data: buffer too small")
 	}
 
@@ -206,7 +216,7 @@ func ZeroOutSignatureDataByType(b []byte, buffers []*PACInfoBuffer, types ...uin
 		if buf == nil || !slices.Contains(types, buf.Type) {
 			continue
 		}
-		if buf.BufferLength < 4 || uint64(len(b)) < buf.Offset+uint64(buf.BufferLength) {
+		if buf.BufferLength < 4 || !bufferInRange(b, buf) {
 			return nil, fmt.Errorf("zero_out_signature_data: buffer too small")
 		}
 		clear(b[buf.Offset+4 : buf.Offset+uint64(buf.BufferLength)])
@@ -222,7 +232,7 @@ func ZeroOutSignatureData(b []byte, sign *PACInfoBuffer) ([]byte, error) {
 		return b, nil
 	}
 
-	if len(b) < int(sign.Offset+uint64(sign.BufferLength)) {
+	if !bufferInRange(b, sign) {
 		return nil, fmt.Errorf("zero_out_signature_data: buffer too small")
 	}
 
