@@ -141,6 +141,10 @@ type Config struct {
 	CredentialDatabase CredentialDatabase
 
 	ServerNames []*name.Name
+
+	// SequenceNumber is the explicit sequence number of the message
+	// (datagram mode); nil means "use the context counter".
+	SequenceNumber *uint64
 }
 
 // MakeOption function is used to build the option structure.
@@ -154,6 +158,17 @@ func MakeOptions(opts ...Option) *Config {
 
 // The option.
 type Option func(*Config)
+
+// WithSequenceNumber function supplies the sequence number for a single per-message
+// operation (MakeSignature, VerifySignature, Wrap, Unwrap and their Ex variants) instead
+// of the context counter. It is meant for datagram (connectionless) security contexts
+// where the sequence number is owned by the transport (e.g. the RPC call sequence
+// number); the context counter is neither used nor advanced.
+func WithSequenceNumber(seq uint64) Option {
+	return func(o *Config) {
+		o.SequenceNumber = &seq
+	}
+}
 
 // WithConfig function sets the configuration.
 func WithConfig(cfg *Config) Option {
@@ -246,6 +261,11 @@ type MessageToken struct {
 	// The input/output signature for verification or
 	// generation.
 	Signature []byte
+	// SequenceNumber is the explicit per-message sequence number
+	// (datagram / connectionless mode, where the caller, not the
+	// context, owns the sequence: i.e. the RPC call sequence number).
+	// If nil, the context counter is used and advanced as usual.
+	SequenceNumber *uint64
 }
 
 func (m *MessageToken) Raw() []byte {
@@ -286,6 +306,10 @@ type MessageTokenEx struct {
 	Payloads []*PayloadEx
 	// The signature.
 	Signature []byte
+	// SequenceNumber is the explicit per-message sequence number
+	// (datagram / connectionless mode). If nil, the context counter
+	// is used and advanced as usual.
+	SequenceNumber *uint64
 }
 
 // PayloadEx represents the list of payloads with capabilities.

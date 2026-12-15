@@ -21,6 +21,33 @@ type MechanismFactory interface {
 	Type() OID
 }
 
+// MechanismWithSecondaryType is implemented by a mechanism (factory) that is also
+// negotiated under other object identifiers, for example Kerberos under the
+// Microsoft identifier 1.2.840.48018.1.2.2 (MS-KILE 3.1.5.1.1).
+type MechanismWithSecondaryType interface {
+	// SecondaryType returns the alternative object identifiers of the mechanism.
+	SecondaryType() []OID
+}
+
+// MatchesType function returns true if the oid is the type or one of the secondary
+// types of the mechanism (factory) m.
+func MatchesType(m interface{ Type() OID }, oid OID) bool {
+
+	if m.Type().Equal(oid) {
+		return true
+	}
+
+	if sm, ok := m.(MechanismWithSecondaryType); ok {
+		for _, t := range sm.SecondaryType() {
+			if t.Equal(oid) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 // MechanismFactoryWithConfig represents the mechanism factory with default
 // configuration attached.
 type MechanismFactoryWithConfig struct {
