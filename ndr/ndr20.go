@@ -340,7 +340,7 @@ func (w *ndr20) ReadData(d any) error {
 		return w.SetErr(err)
 	}
 
-	order, float := w.buf.Order(), w.buf.Float()
+	order := w.buf.Order()
 
 	switch d := d.(type) {
 	case *bool:
@@ -362,9 +362,9 @@ func (w *ndr20) ReadData(d any) error {
 	case *int64:
 		*d = int64(order.Uint64(buf))
 	case *float32:
-		*d = float.Float32frombits(order.Uint32(buf))
+		*d = w.buf.Float().Float32frombits(order.Uint32(buf))
 	case *float64:
-		*d = float.Float64frombits(order.Uint64(buf))
+		*d = w.buf.Float().Float64frombits(order.Uint64(buf))
 	case *Int3264:
 		*(*int64)(d) = int64(order.Uint32(buf))
 	case *Uint3264:
@@ -423,7 +423,7 @@ func (w *ndr20) WriteData(d any) error {
 		return w.SetErr(w.buf.WriteRepresentation(drep))
 	}
 
-	order, float := w.buf.Order(), w.buf.Float()
+	order := w.buf.Order()
 
 	switch d := d.(type) {
 	case bool:
@@ -449,9 +449,9 @@ func (w *ndr20) WriteData(d any) error {
 	case int64:
 		order.PutUint64(buf, uint64(d))
 	case float32:
-		order.PutUint32(buf, float.Float32bits(d))
+		order.PutUint32(buf, w.buf.Float().Float32bits(d))
 	case float64:
-		order.PutUint64(buf, float.Float64bits(d))
+		order.PutUint64(buf, w.buf.Float().Float64bits(d))
 	case Int3264:
 		order.PutUint32(buf, uint32(d))
 	case Uint3264:
