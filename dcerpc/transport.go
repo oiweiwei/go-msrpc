@@ -323,13 +323,13 @@ func (c *transport) makeConn(o *option) *clientConn {
 
 	conns, mu := make([]*clientConn, len(o.Presentations)), new(sync.RWMutex)
 	size := c.settings.FragmentSize()
-	buffers := &sync.Pool{New: func() any { return new(make([]byte, size)) }}
 
 	for i := range conns {
 		conns[i] = &clientConn{
 			mu:           mu,
 			transport:    c,
-			buffers:      buffers,
+			tx:           make([]byte, size),
+			rx:           make([]byte, size),
 			security:     o.Security,
 			verify:       c.makeVerify(i, o),
 			presentation: o.Presentations[i],
