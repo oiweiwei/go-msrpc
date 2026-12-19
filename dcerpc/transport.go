@@ -325,12 +325,14 @@ func (c *transport) makeVerify(i int, o *option) *VerificationTrailer {
 func (c *transport) makeConn(o *option) *clientConn {
 
 	conns, mu := make([]*clientConn, len(o.Presentations)), new(sync.RWMutex)
+	size := c.settings.FragmentSize()
 
 	for i := range conns {
 		conns[i] = &clientConn{
 			mu:           mu,
 			transport:    c,
-			buffer:       make([]byte, c.settings.FragmentSize()),
+			tx:           make([]byte, size),
+			rx:           make([]byte, size),
 			security:     o.Security,
 			verify:       c.makeVerify(i, o),
 			presentation: o.Presentations[i],

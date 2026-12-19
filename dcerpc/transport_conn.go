@@ -76,13 +76,12 @@ func (c *call) ReadBuffer(ctx context.Context, p []byte) (Header, error) {
 	return hdr, nil
 }
 
-// Ready function is used to lock the call until particular action from
-// the reader will be performed.
-func (c *call) Ready(ctx context.Context) {
-	// done.
+// Once ReadBuffer succeeds the receiver needs an acknowledgement, even
+// if the caller cancels while decoding. Stop waiting if recv has exited.
+func (c *call) Ready(_ context.Context) {
 	select {
 	case c.inQ <- nil:
-	case <-ctx.Done():
+	case <-c.done:
 	}
 }
 
@@ -203,9 +202,7 @@ func (t *transport) recvLoop(ctx context.Context) error {
 // recv.
 func (t *transport) recv(ctx context.Context, call *call) error {
 
-	if t.settings.Multiplexing {
-		defer close(call.done)
-	}
+	defer close(call.done)
 
 	// close output query for preventing the deadlock.
 	defer close(call.outQ)
@@ -356,8 +353,9 @@ func newTimer(t **time.Timer, dur time.Duration) {
 
 // clearTimer.
 func clearTimer(t **time.Timer) {
-	if *t != nil && !(*t).Stop() {
-		<-((*t).C)
+	if *t != nil {
+		// The timeout case may already have consumed the timer value.
+		(*t).Stop()
 	}
 }
 

@@ -30,8 +30,9 @@ type clientConn struct {
 	verify *VerificationTrailer
 	// The communication channel.
 	transport *transport
-	// The receive/transmit buffers.
-	buffer []byte
+	// The transmit and receive buffers. They are separate because the next
+	// call can encode its request while the previous response is decoded.
+	tx, rx []byte
 	// The subconnections (connection negotiated with
 	// the same bind instruction).
 	subs []*clientConn
@@ -262,11 +263,6 @@ func (c *clientConn) Wrap(ctx context.Context, hdr Header, raw []byte, call Call
 // Unwrap function unwraps the encrypted/signed raw bytes.
 func (c *clientConn) Unwrap(ctx context.Context, hdr Header, raw []byte, call Call) error {
 
-	// indicate ready when security context will be locked.
-	// XXX: set the ready flag once we acquire the security context lock.
-	// (see afterLock parameter in Unwrap function).
-	// defer call.Ready(ctx)
-
 	pkt := &Packet{Header: hdr, raw: raw[:hdr.FragLength]}
 
 	if pkt.start = RequestSize; pkt.Header.PacketFlags&PacketFlagObjectUUID != 0 {
@@ -277,16 +273,18 @@ func (c *clientConn) Unwrap(ctx context.Context, hdr Header, raw []byte, call Ca
 		pkt.end -= int(pkt.Header.AuthLength) + SecurityTrailerSize
 	}
 
-	if c.security.CanWrap(ctx, pkt) {
-		if err := c.security.Unwrap(ctx, pkt, call.Ready); err != nil {
-			return err
-		}
-	} else {
-		call.Ready(ctx)
+	// For intermediate fragments the next ReadBuffer is in the same
+	// invocation. Only the last fragment needs to wait for decoding.
+	ready := call.Ready
+	if hdr.PacketFlags.IsSet(PacketFlagLastFrag) {
+		ready = func(context.Context) {}
 	}
 
+	if c.security.CanWrap(ctx, pkt) {
+		return c.security.Unwrap(ctx, pkt, ready)
+	}
+	ready(ctx)
 	return nil
-
 }
 
 // WritePacket function encodes, encrypts/signs and sends the packet to the server.
@@ -308,18 +306,18 @@ func (c *clientConn) writePacket(ctx context.Context, call Call, pkt *Packet) er
 
 	c.logger.Debug().EmbedObject(pkt.Header).EmbedObject(pkt.PDU).Msg("writing packet")
 
-	if err := c.transport.EncodePacket(ctx, pkt, c.buffer); err != nil {
+	if err := c.transport.EncodePacket(ctx, pkt, c.tx); err != nil {
 		return fmt.Errorf("encode packet: %w", err)
 	}
 
-	if err := c.Wrap(ctx, pkt.Header, c.buffer, call); err != nil {
+	if err := c.Wrap(ctx, pkt.Header, c.tx, call); err != nil {
 		return fmt.Errorf("wrap packet: %w", err)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, c.transport.settings.Timeout)
 	defer cancel()
 
-	if err := call.WriteBuffer(ctx, pkt.Header, c.buffer); err != nil {
+	if err := call.WriteBuffer(ctx, pkt.Header, c.tx); err != nil {
 		return fmt.Errorf("write buffer: %w", err)
 	}
 
@@ -351,18 +349,24 @@ func (c *clientConn) readPacket(ctx context.Context, call Call, pkt *Packet) (*P
 	ctx, cancel := context.WithTimeout(ctx, c.transport.settings.Timeout)
 	defer cancel()
 
-	hdr, err := call.ReadBuffer(ctx, c.buffer)
+	hdr, err := call.ReadBuffer(ctx, c.rx)
 	if err != nil {
 		return nil, fmt.Errorf("read buffer: %w", err)
 	}
 
 	c.logger.Debug().EmbedObject(hdr).Msg("reading packet")
 
-	if err := c.Unwrap(ctx, hdr, c.buffer, call); err != nil {
+	// The next call can reuse rx as soon as we signal Ready. Keep it
+	// until DecodePacket returns, including on unwrap or decode errors.
+	if hdr.PacketFlags.IsSet(PacketFlagLastFrag) {
+		defer call.Ready(ctx)
+	}
+
+	if err := c.Unwrap(ctx, hdr, c.rx, call); err != nil {
 		return nil, fmt.Errorf("unwrap packet: %w", err)
 	}
 
-	if pkt, err = c.transport.DecodePacket(ctx, pkt, c.buffer); err != nil {
+	if pkt, err = c.transport.DecodePacket(ctx, pkt, c.rx); err != nil {
 		return nil, fmt.Errorf("decode packet: %w", err)
 	}
 
