@@ -16,13 +16,68 @@ type Config struct {
 	MechanismsList []gssapi.MechanismFactory
 	// Require mechanism list MIC.
 	RequireMechanismListMIC bool
+	// Do not send the mechanism list MIC (RFC 4178, section 5: optional if the preferred mechanism of the initiator
+	// is selected). For the peers that do not support it: sending the MIC consumes a sequence number of the
+	// mechanism, which Windows Server 2003 does not count, and its first protected message is rejected.
+	NoMechanismListMIC bool
+}
+
+type SelectedMechanism struct {
+	gssapi.Mechanism
+	OID        asn1.ObjectIdentifier
+	Optimistic bool
+}
+
+func (s SelectedMechanism) IsValid() bool {
+	return s.Mechanism != nil && len(s.OID) > 0
+}
+
+// Matches function returns true if the oid is the one the mechanism was selected under or one of
+// the types of the mechanism itself (the embedded interface does not promote SecondaryType).
+func (s SelectedMechanism) Matches(oid gssapi.OID) bool {
+	return (gssapi.OID)(s.OID).Equal(oid) || gssapi.MatchesType(s.Mechanism, oid)
+}
+
+func (s SelectedMechanism) MechanismEx() (gssapi.MechanismEx, bool) {
+	mechEx, ok := (any)(s.Mechanism).(gssapi.MechanismEx)
+	return mechEx, ok
+}
+
+type MechanismOption struct {
+	// OID of the mechanism.
+	OID asn1.ObjectIdentifier
+	// Optimistic indicates whether the mechanism was selected optimistically (the first mechanism of the initiator).
+	Optimistic bool
+}
+
+func NewSelectedMechanism(ctx context.Context, factory gssapi.MechanismFactory, opts MechanismOption) (SelectedMechanism, error) {
+
+	mech, err := factory.New(ctx)
+	if err != nil {
+		return SelectedMechanism{}, fmt.Errorf("mechanism new: %w", err)
+	}
+
+	ret := SelectedMechanism{
+		Mechanism: mech,
+		OID:       (asn1.ObjectIdentifier)(mech.Type()),
+	}
+
+	if len(opts.OID) > 0 {
+		ret.OID = opts.OID
+	}
+
+	if opts.Optimistic {
+		ret.Optimistic = true
+	}
+
+	return ret, nil
 }
 
 type Authentifier struct {
 	// The authentifier configuration.
 	*Config
 	// The selected mechanism.
-	Mechanism gssapi.Mechanism
+	Mechanism SelectedMechanism
 	// The retrieved Mechanism List.
 	RetrievedMechanismList []asn1.ObjectIdentifier
 }
@@ -31,9 +86,9 @@ func (a *Authentifier) Negotiate(ctx context.Context) ([]byte, error) {
 
 	var err error
 
-	a.Mechanism, err = a.MechanismsList[0].New(ctx)
+	a.Mechanism, err = NewSelectedMechanism(ctx, a.MechanismsList[0], MechanismOption{Optimistic: true})
 	if err != nil {
-		return nil, fmt.Errorf("spnego: init: mechanism new: %w", err)
+		return nil, fmt.Errorf("spnego: init: %w", err)
 	}
 
 	// initiate payload.
@@ -90,7 +145,7 @@ func (a *Authentifier) ServerRespond(ctx context.Context, b []byte) ([]byte, err
 			return nil, err
 		}
 
-		if a.Mechanism == nil {
+		if !a.Mechanism.IsValid() {
 			return nil, fmt.Errorf("spnego: init: no mechanism selected")
 		}
 
@@ -123,8 +178,19 @@ func (a *Authentifier) ServerRespond(ctx context.Context, b []byte) ([]byte, err
 			return nil, fmt.Errorf("spnego: init: select mechanism: %w", err)
 		}
 
-		if a.Mechanism == nil {
+		if !a.Mechanism.IsValid() {
 			return nil, fmt.Errorf("spnego: init: no mechanism selected")
+		}
+
+		if !a.Mechanism.Optimistic {
+			// the optimistic token belongs to the first mechanism of the initiator, not to the
+			// selected one: discard it and let the initiator start the selected mechanism
+			// (RFC 4178, section 4.2.2).
+			b, err := (&NegTokenResp{SupportedMech: a.Mechanism.OID, State: AcceptIncomplete, IsTarget: true}).Marshal(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("spnego: init: marshal neg token resp: %w", err)
+			}
+			return b, nil
 		}
 
 		tok, err := a.Mechanism.Accept(ctx, &gssapi.Token{Payload: init.MechToken})
@@ -133,7 +199,7 @@ func (a *Authentifier) ServerRespond(ctx context.Context, b []byte) ([]byte, err
 		}
 
 		resp := &NegTokenResp{
-			SupportedMech: (asn1.ObjectIdentifier)(a.Mechanism.Type()),
+			SupportedMech: a.Mechanism.OID,
 			ResponseToken: tok.Payload,
 			State:         AcceptIncomplete,
 			IsTarget:      true,
@@ -173,7 +239,7 @@ func (a *Authentifier) ServerRespond(ctx context.Context, b []byte) ([]byte, err
 	micTok := resp.MechListMIC
 
 	resp = &NegTokenResp{
-		SupportedMech: (asn1.ObjectIdentifier)(a.Mechanism.Type()),
+		SupportedMech: a.Mechanism.OID,
 		ResponseToken: mechTok.Payload,
 		State:         AcceptIncomplete,
 		IsTarget:      true,
@@ -203,34 +269,48 @@ func (a *Authentifier) ServerRespond(ctx context.Context, b []byte) ([]byte, err
 	return b, nil
 }
 
+// ComputeSignature verifies the mechanism list MIC of the initiator and returns the MIC of the acceptor. The MIC is
+// optional (RFC 4178, section 5): the acceptor answers with one only if the initiator sent one (or it is required),
+// as the initiator does not expect it otherwise (and its sequence numbers would diverge).
 func (a *Authentifier) ComputeSignature(ctx context.Context, tok []byte) ([]byte, error) {
 
-	// create mechanism list mic.
+	var sgn []byte
 
-	b, err := asn1.Marshal(a.MakeMechanismList(ctx))
-	if err != nil {
-		return nil, fmt.Errorf("spnego: init: marshal mech list: %w", err)
+	if len(tok) == 0 && a.Config.RequireMechanismListMIC {
+		return nil, fmt.Errorf("spnego: init: mech list mic is required but was not sent")
 	}
 
-	if len(tok) > 0 {
-		if err := a.Mechanism.VerifySignature(ctx, &gssapi.MessageToken{Payload: b, Signature: tok}); err != nil {
-			return nil, fmt.Errorf("spnego: init: verify mech list mic: %w", err)
+	if len(tok) > 0 || a.Config.RequireMechanismListMIC {
+
+		// create mechanism list mic.
+
+		b, err := asn1.Marshal(a.MakeMechanismList(ctx))
+		if err != nil {
+			return nil, fmt.Errorf("spnego: init: marshal mech list: %w", err)
 		}
+
+		if len(tok) > 0 {
+			if err := a.Mechanism.VerifySignature(ctx, &gssapi.MessageToken{Payload: b, Signature: tok}); err != nil {
+				return nil, fmt.Errorf("spnego: init: verify mech list mic: %w", err)
+			}
+		}
+
+		msgTok, err := a.Mechanism.MakeSignature(ctx, &gssapi.MessageToken{Payload: b})
+		if err != nil {
+			return nil, fmt.Errorf("spnego: init: make mech list signature: %w", err)
+		}
+
+		sgn = msgTok.Signature
 	}
 
-	sgn, err := a.Mechanism.MakeSignature(ctx, &gssapi.MessageToken{Payload: b})
-	if err != nil {
-		return nil, fmt.Errorf("spnego: init: make mech list signature: %w", err)
-	}
-
-	rst, ok := (any)(a.Mechanism).(interface{ ResetSecurityService(context.Context) error })
+	rst, ok := (any)(a.Mechanism.Mechanism).(interface{ ResetSecurityService(context.Context) error })
 	if ok {
 		if err := rst.ResetSecurityService(ctx); err != nil {
 			return nil, fmt.Errorf("spnego: init: reset security service: %w", err)
 		}
 	}
 
-	return sgn.Signature, nil
+	return sgn, nil
 }
 
 func (a *Authentifier) Respond(ctx context.Context, b []byte) ([]byte, error) {
@@ -253,7 +333,7 @@ func (a *Authentifier) Respond(ctx context.Context, b []byte) ([]byte, error) {
 			return nil, gssapi.ErrFailure
 		}
 
-		if a.Mechanism == nil {
+		if !a.Mechanism.IsValid() {
 			return nil, gssapi.ErrUnavailable
 		}
 
@@ -265,6 +345,15 @@ func (a *Authentifier) Respond(ctx context.Context, b []byte) ([]byte, error) {
 
 		if resp.State == Reject {
 			return nil, fmt.Errorf("spnego: init: %w", ErrReject)
+		}
+
+		if len(resp.SupportedMech) > 0 && !a.Mechanism.Matches((gssapi.OID)(resp.SupportedMech)) {
+			// the acceptor selected another mechanism than the optimistic one: start it
+			// (its first token goes into the next negTokenResp, RFC 4178, section 4.2.2).
+			if a.Mechanism, err = a.SelectSupportedMechanism(ctx, resp.SupportedMech); err != nil {
+				return nil, err
+			}
+			resp.ResponseToken = nil
 		}
 
 		if resp.State == AcceptCompleted {
@@ -294,7 +383,7 @@ func (a *Authentifier) Respond(ctx context.Context, b []byte) ([]byte, error) {
 			// reset the security service.
 			// (note that sequence number must not be resetted, only cipher sequence).
 
-			rst, ok := (any)(a.Mechanism).(interface{ ResetSecurityService(context.Context) error })
+			rst, ok := (any)(a.Mechanism.Mechanism).(interface{ ResetSecurityService(context.Context) error })
 			if ok {
 				if err := rst.ResetSecurityService(ctx); err != nil {
 					return nil, fmt.Errorf("spnego: init: reset security service: %w", err)
@@ -320,19 +409,22 @@ func (a *Authentifier) Respond(ctx context.Context, b []byte) ([]byte, error) {
 
 		// create mechanism list mic.
 
-		b, err := asn1.Marshal(a.MakeMechanismList(ctx))
-		if err != nil {
-			return nil, fmt.Errorf("spnego: init: marshal mech list: %w", err)
+		if !a.Config.NoMechanismListMIC {
+
+			b, err := asn1.Marshal(a.MakeMechanismList(ctx))
+			if err != nil {
+				return nil, fmt.Errorf("spnego: init: marshal mech list: %w", err)
+			}
+
+			sgn, err := a.Mechanism.MakeSignature(ctx, &gssapi.MessageToken{Payload: b})
+			if err != nil {
+				return nil, fmt.Errorf("spnego: init: make mech list signature: %w", err)
+			}
+
+			resp.MechListMIC = sgn.Signature
 		}
 
-		sgn, err := a.Mechanism.MakeSignature(ctx, &gssapi.MessageToken{Payload: b})
-		if err != nil {
-			return nil, fmt.Errorf("spnego: init: make mech list signature: %w", err)
-		}
-
-		resp.MechListMIC = sgn.Signature
-
-		rst, ok := interface{}(a.Mechanism).(interface{ ResetSecurityService(context.Context) error })
+		rst, ok := interface{}(a.Mechanism.Mechanism).(interface{ ResetSecurityService(context.Context) error })
 		if ok {
 			if err := rst.ResetSecurityService(ctx); err != nil {
 				return nil, fmt.Errorf("spnego: init: reset security service: %w", err)
@@ -368,15 +460,39 @@ func (a *Authentifier) MakeMechanismList(ctx context.Context) []asn1.ObjectIdent
 	return mechTypes
 }
 
-func (a *Authentifier) SelectMechanism(ctx context.Context) (gssapi.Mechanism, error) {
+// SelectSupportedMechanism function returns the new instance of the mechanism the acceptor
+// selected (supportedMech), which must be one of the mechanisms the initiator offered.
+func (a *Authentifier) SelectSupportedMechanism(ctx context.Context, oid asn1.ObjectIdentifier) (SelectedMechanism, error) {
+
+	for i := range a.MechanismsList {
+		if gssapi.MatchesType(a.MechanismsList[i], (gssapi.OID)(oid)) {
+			m, err := a.MechanismsList[i].New(ctx)
+			if err != nil {
+				return SelectedMechanism{}, fmt.Errorf("spnego: init: supported mechanism %v: %w", oid, err)
+			}
+			return SelectedMechanism{
+				Mechanism:  m,
+				OID:        oid,
+				Optimistic: false,
+			}, nil
+		}
+	}
+
+	return SelectedMechanism{}, fmt.Errorf("spnego: init: acceptor selected a mechanism that was not offered: %v", oid)
+}
+
+func (a *Authentifier) SelectMechanism(ctx context.Context) (SelectedMechanism, error) {
 
 	var err error
 
-	// select the mechanism from the retrieved list.
-	for i := range a.MechanismsList {
-		for _, rm := range a.RetrievedMechanismList {
-			if a.MechanismsList[i].Type().Equal((gssapi.OID)(rm)) {
-				if a.Mechanism, err = a.MechanismsList[i].New(ctx); err != nil {
+	// select the mechanism from the retrieved list, in the order of preference of the initiator.
+	for j, rm := range a.RetrievedMechanismList {
+		for i := range a.MechanismsList {
+			if gssapi.MatchesType(a.MechanismsList[i], (gssapi.OID)(rm)) {
+				if a.Mechanism, err = NewSelectedMechanism(ctx, a.MechanismsList[i], MechanismOption{
+					OID:        rm,
+					Optimistic: j == 0,
+				}); err != nil {
 					continue
 				}
 				return a.Mechanism, nil
@@ -384,5 +500,5 @@ func (a *Authentifier) SelectMechanism(ctx context.Context) (gssapi.Mechanism, e
 		}
 	}
 
-	return nil, err
+	return SelectedMechanism{}, err
 }

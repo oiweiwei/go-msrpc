@@ -383,6 +383,10 @@ func Wrap(ctx context.Context, tok *MessageToken, opts ...Option) (*MessageToken
 
 	cfg := MakeOptions(append(cc.DefaultOptions, opts...)...)
 
+	if tok.SequenceNumber == nil {
+		tok.SequenceNumber = cfg.SequenceNumber
+	}
+
 	if cfg.QoP >= 0 {
 		tok.QoP = cfg.QoP
 	}
@@ -408,6 +412,10 @@ func WrapEx(ctx context.Context, tokEx *MessageTokenEx, opts ...Option) (*Messag
 	}
 
 	cfg := MakeOptions(append(cc.DefaultOptions, opts...)...)
+
+	if tokEx.SequenceNumber == nil {
+		tokEx.SequenceNumber = cfg.SequenceNumber
+	}
 
 	if cfg.QoP >= 0 {
 		tokEx.QoP = cfg.QoP
@@ -442,6 +450,10 @@ func Unwrap(ctx context.Context, tok *MessageToken, opts ...Option) (*MessageTok
 
 	cfg := MakeOptions(append(cc.DefaultOptions, opts...)...)
 
+	if tok.SequenceNumber == nil {
+		tok.SequenceNumber = cfg.SequenceNumber
+	}
+
 	if cfg.QoP >= 0 {
 		tok.QoP = cfg.QoP
 	}
@@ -467,6 +479,10 @@ func UnwrapEx(ctx context.Context, tokEx *MessageTokenEx, opts ...Option) (*Mess
 	}
 
 	cfg := MakeOptions(append(cc.DefaultOptions, opts...)...)
+
+	if tokEx.SequenceNumber == nil {
+		tokEx.SequenceNumber = cfg.SequenceNumber
+	}
 
 	if cfg.QoP >= 0 {
 		tokEx.QoP = cfg.QoP
@@ -501,6 +517,10 @@ func MakeSignature(ctx context.Context, tok *MessageToken, opts ...Option) (*Mes
 
 	cfg := MakeOptions(append(cc.DefaultOptions, opts...)...)
 
+	if tok.SequenceNumber == nil {
+		tok.SequenceNumber = cfg.SequenceNumber
+	}
+
 	if cfg.QoP >= 0 {
 		tok.QoP = cfg.QoP
 	}
@@ -526,6 +546,10 @@ func MakeSignatureEx(ctx context.Context, tokEx *MessageTokenEx, opts ...Option)
 	}
 
 	cfg := MakeOptions(append(cc.DefaultOptions, opts...)...)
+
+	if tokEx.SequenceNumber == nil {
+		tokEx.SequenceNumber = cfg.SequenceNumber
+	}
 
 	if cfg.QoP >= 0 {
 		tokEx.QoP = cfg.QoP
@@ -560,6 +584,10 @@ func VerifySignature(ctx context.Context, tok *MessageToken, opts ...Option) err
 
 	cfg := MakeOptions(append(cc.DefaultOptions, opts...)...)
 
+	if tok.SequenceNumber == nil {
+		tok.SequenceNumber = cfg.SequenceNumber
+	}
+
 	if cfg.QoP >= 0 {
 		tok.QoP = cfg.QoP
 	}
@@ -583,6 +611,10 @@ func VerifySignatureEx(ctx context.Context, tokEx *MessageTokenEx, opts ...Optio
 	}
 
 	cfg := MakeOptions(append(cc.DefaultOptions, opts...)...)
+
+	if tokEx.SequenceNumber == nil {
+		tokEx.SequenceNumber = cfg.SequenceNumber
+	}
 
 	if cfg.QoP >= 0 {
 		tokEx.QoP = cfg.QoP

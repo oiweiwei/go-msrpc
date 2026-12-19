@@ -158,7 +158,7 @@ func (m *Mechanism) VerifySignature(ctx context.Context, tok *gssapi.MessageToke
 
 // WrapEx function.
 func (m *Mechanism) WrapEx(ctx context.Context, tok *gssapi.MessageTokenEx) (*gssapi.MessageTokenEx, error) {
-	mechEx, ok := (interface{})(m.Mechanism).(gssapi.MechanismEx)
+	mechEx, ok := m.Mechanism.MechanismEx()
 	if !ok {
 		return nil, gssapi.ContextError(ctx, gssapi.Unavailable, gssapi.ErrUnavailable)
 	}
@@ -167,7 +167,7 @@ func (m *Mechanism) WrapEx(ctx context.Context, tok *gssapi.MessageTokenEx) (*gs
 
 // UnwrapEx function.
 func (m *Mechanism) UnwrapEx(ctx context.Context, tok *gssapi.MessageTokenEx) (*gssapi.MessageTokenEx, error) {
-	mechEx, ok := (interface{})(m.Mechanism).(gssapi.MechanismEx)
+	mechEx, ok := m.Mechanism.MechanismEx()
 	if !ok {
 		return nil, gssapi.ContextError(ctx, gssapi.Unavailable, gssapi.ErrUnavailable)
 	}
@@ -176,7 +176,7 @@ func (m *Mechanism) UnwrapEx(ctx context.Context, tok *gssapi.MessageTokenEx) (*
 
 // MakeSignatureEx function.
 func (m *Mechanism) MakeSignatureEx(ctx context.Context, tok *gssapi.MessageTokenEx) (*gssapi.MessageTokenEx, error) {
-	mechEx, ok := (interface{})(m.Mechanism).(gssapi.MechanismEx)
+	mechEx, ok := m.Mechanism.MechanismEx()
 	if !ok {
 		return nil, gssapi.ContextError(ctx, gssapi.Unavailable, gssapi.ErrUnavailable)
 	}
@@ -185,7 +185,7 @@ func (m *Mechanism) MakeSignatureEx(ctx context.Context, tok *gssapi.MessageToke
 
 // VerifySignatureEx function.
 func (m *Mechanism) VerifySignatureEx(ctx context.Context, tok *gssapi.MessageTokenEx) error {
-	mechEx, ok := (interface{})(m.Mechanism).(gssapi.MechanismEx)
+	mechEx, ok := m.Mechanism.MechanismEx()
 	if !ok {
 		return gssapi.ContextError(ctx, gssapi.Unavailable, gssapi.ErrUnavailable)
 	}
